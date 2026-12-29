@@ -1,0 +1,3 @@
+#!/bin/zsh
+# runs up to three scoring jobs at the same time: sc.sh '<json>' '<json>' ...
+cd /private/tmp/claude-501/s/983147393809/scratchpad/visit; i=1; for j in "$@"; do (SLOT=$i LIMIT=${LIMIT:-58000} node score.mjs "$j" 2>&1 | grep -v "INFO\|Graph\|W1227\|I1227\|W1226\|I1226" | cut -c1-900) & i=$((i+1)); done; wait

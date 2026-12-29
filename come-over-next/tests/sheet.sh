@@ -1,0 +1,3 @@
+#!/bin/zsh
+# sheet.sh out.jpg file1 file2 ... : crops the middle of each result and puts up to 4 in a row
+cd /private/tmp/claude-501/s/983147393809/scratchpad/visit/seq; o=$1; shift; crop=${CROP:-400:640:420:60}; cols=${COLS:-4}; n=$#; in=(); f=""; i=0; for p in "$@"; do in+=(-i $p); f+="[$i]crop=$crop,setsar=1[v$i];"; i=$((i+1)); done; l=""; for ((k=0;k<n;k++)); do l+="[v$k]"; done; lay=""; w=${crop%%:*}; h=${${crop#*:}%%:*}; for ((k=0;k<n;k++)); do lay+="$(( (k%cols)*w ))_$(( (k/cols)*h ))|"; done; if ((n>1)); then ffmpeg -v error -y "${in[@]}" -filter_complex "$f${l}xstack=inputs=$n:layout=${lay%|}:fill=black" -q:v 2 -frames:v 1 ../out/$o; else ffmpeg -v error -y "${in[@]}" -filter_complex "[0]crop=$crop" -q:v 2 -frames:v 1 ../out/$o; fi

@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Come over</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #14130f; color: #f6f3ea; font: 500 18px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden }
+  canvas { position: fixed; inset: 0; margin: auto; width: 100vw; height: 100vh; object-fit: contain }
+  #panel { position: fixed; left: 6vw; bottom: 8vh; max-width: 33em }
+  #panel h1 { font-size: clamp(44px, 7vw, 96px); line-height: 1; letter-spacing: -.035em; margin: 0 0 .3em; font-weight: 700 }
+  #panel p { margin: 0 0 1.1em; color: #d8d3c5 }
+  #panel .small { font-size: 14px; color: #a8a294 }
+  #panel .code { font: 700 clamp(34px, 5vw, 60px)/1.1 ui-monospace, Menlo, monospace; color: #f6f3ea; user-select: all; overflow-wrap: anywhere }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 1.1em }
+  button, select, input { font: inherit; font-weight: 700; padding: .7em 1.2em; border: 0; border-radius: 0; background: #f6f3ea; color: #14130f }
+  button { cursor: pointer } button.plain, select, input { background: #37342b; color: #f6f3ea } input { width: 9em; font-family: ui-monospace, Menlo, monospace }
+  :focus-visible { outline: 3px solid #ffb84d; outline-offset: 3px }
+  #hint { position: fixed; left: 4vw; right: 4vw; top: 5vh; text-align: center; font-size: clamp(24px, 6.4vw, 104px); line-height: 1.05; font-weight: 700; letter-spacing: -.02em; text-shadow: 0 2px 24px rgba(0,0,0,.75); pointer-events: none }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<div id="hint" role="status"></div>
+<div id="panel">
+  <h1>Come over.</h1>
+  <p>A friend far away walks into your room. They are their real size, they stand on your floor, and you can walk around each other. You each need a laptop, some space and a light on.</p>
+  <div class="row"><label for="tall">Your height</label><select id="tall"></select></div>
+  <div class="row" id="ways"><button id="invite">Invite a friend</button><button id="join" class="plain">I have a code</button><button id="solo" class="plain">Try it alone</button></div>
+  <p class="small">Your friend sees only you, not your room. The call is encrypted and never recorded.</p>
+</div>
+<script type="module">
+// Each side is one ordinary webcam. The app works out where a person stands in metres, cuts them out of their room, and stands them on the other person's floor.
+const W = 1280, H = 720, F = .87 * W, SW = 640, SH = 360; // F: focal length of a typical laptop camera, in pixels
+const OW = 960, OH = 540, CODE = 40, OUT = OH * 2 + CODE; // what gets sent: the person in colour, below that their outline, below that the picture's number as 15 black or white squares
+const { sin, cos, min, max, abs, hypot, exp, round, atan2 } = Math, clamp = (x, a, b) => min(b, max(a, x)), lerp = (a, b, t) => a + (b - a) * t, smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length, middle = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const layer = (w, h, read) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c.getContext('2d', { willReadFrequently: !!read }); };
+
+// ---------- where someone stands ----------
+// One camera cannot see distance. But once you type in your height, the places where your feet and eyes land in the picture say how high the camera sits, how it is tilted, and how far away you are.
+const FEET = [[27, 29, 31], [28, 30, 32]], FACE = [2, 5, 7, 8], RISE = { 27: .13, 28: .13, 29: .085, 30: .085, 31: .038, 32: .038 }; // how high each foot point sits above the floor, in metres
+const ray = p => [(p.x - .5) * W / F, (p.y - .5) * H / F], shown = p => p.visibility > .5 && p.x > 0 && p.x < 1 && p.y > 0 && p.y < .985;
+const tip = (world, a) => world.map(p => ({ x: p.x, y: p.y * cos(a) - p.z * sin(a), z: p.y * sin(a) + p.z * cos(a) }));
+const onFloor = (v, up, c) => (c.h - up) / max(.02, v * cos(c.a) - sin(c.a)) * (v * sin(c.a) + cos(c.a)); // how far along the floor something is that sits `up` metres above it and shows at height v
+function reach(flat, real) { // how far away a real-size skeleton has to stand to line up with the picture
+  let w = 0, su = 0, sv = 0, q = 0, a = 0, b = 0, c = 0; flat.forEach((p, i) => { const k = p.visibility ** 2, r = real[i]; if (k < .2 || p.x < 0 || p.x > 1 || p.y < 0 || p.y > .985) return; const [u, v] = ray(p), e = u * r.z - r.x, f = v * r.z - r.y; w += k; su += k * u; sv += k * v; q += k * (u * u + v * v); a += k * e; b += k * f; c -= k * (u * e + v * f); });
+  const z = (c + (su * a + sv * b) / w) / (q - (su * su + sv * sv) / w); return w > 1.2 && z > .25 && z < 12 ? z : null;
+}
+class Body {
+  constructor(tall) { Object.assign(this, { tall, cam: { h: .9, a: 0, sure: false }, goal: null, bins: new Map(), lean: -.15, grip: tall / 1.7, x: 0, z: 2, feet: [[0, 2], [0, 2]], cut: true, seen: -1e9, tried: 0, odd: 0 }); }
+  standing(flat, world) { // a clear view of someone upright on both feet, or nothing
+    if (!FEET.flat().every(i => shown(flat[i])) || flat[0].y < .01) return null; const d = (i, j) => hypot(world[i].x - world[j].x, world[i].y - world[j].y, world[i].z - world[j].z), m = (i, j, k) => (world[i][k] + world[j][k]) / 2;
+    if ([[23, 25, 27], [24, 26, 28]].some(([a, b, c]) => d(a, c) < .97 * (d(a, b) + d(b, c)))) return null;
+    return { feet: FEET.map(f => f.map(i => [ray(flat[i])[1], RISE[i]])), eye: mean(FACE.map(i => ray(flat[i])[1])), lean: atan2(m(11, 12, 'z') - m(27, 28, 'z'), m(27, 28, 'y') - m(11, 12, 'y')) };
+  }
+  miss(s, c) { // how far the eyes are from where someone this tall should have them
+    const z = s.feet.map(f => mean(f.map(([v, up]) => onFloor(v, up, c)))), near = min(...z), Z = near + min(.12, abs(z[0] - z[1]) / 2), d = c.h - this.tall * .926; return s.eye - (d * cos(c.a) + Z * sin(c.a)) / (Z * cos(c.a) - d * sin(c.a));
+  }
+  learn(flat, world, t) {
+    const s = this.standing(flat, world); if (!s) return; if (this.cam.sure) { this.odd = abs(this.miss(s, this.goal)) > .06 ? this.odd + 1 : 0; if (this.odd > 45) { this.bins.clear(); this.cam.sure = false; this.goal = null; this.odd = 0; } } // somebody moved the laptop
+    const k = round(Math.log(max(.02, s.feet[0][0][0] - s.eye)) * 12), b = this.bins.get(k) || this.bins.set(k, []).get(k); b.push(s); if (b.length > 9) b.splice(Math.random() * 9 | 0, 1);
+    const full = [...this.bins.values()].filter(b => b.length > 3), n = [...this.bins.values()].flat().length; if (t - this.tried < (this.goal ? 1500 : 300) || !(full.length > 2 || (n > 8 && (this.held = (this.held || 0) + 1) > 4))) return; this.tried = t; this.fit();
+  }
+  fit() { // the camera height and tilt that best explain everything seen so far
+    const all = [...this.bins.values()], lean = middle(all.flat().map(s => s.lean)), guess = lean + .157; // the tracker leans people about 9 degrees toward the camera
+    const cost = (a, h) => { let c = ((a - guess) / .07) ** 2 + ((h - .85) / .5) ** 2; for (const b of all) c += (middle(b.map(s => this.miss(s, { a, h }))) / .008) ** 2 * min(1, b.length / 4); return c; };
+    let best = this.goal ? [cost(this.goal.a, this.goal.h), this.goal.a, this.goal.h] : [1e9], da = .02, dh = .05; const test = (a, h) => { const c = h > .2 && h < 2 && abs(a) < .5 ? cost(a, h) : 1e9; if (c < best[0]) best = [c, a, h]; };
+    if (!this.goal) { for (let a = -.45; a <= .45; a += .03) for (let h = .25; h <= 1.75; h += .075) test(a, h); } for (let i = 0; i < 6; i++, da /= 2, dh /= 2) { const [, a, h] = best; for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) test(a + i * da, h + j * dh); }
+    this.lean = lean; this.goal = { a: best[1], h: best[2] }; if (!this.cam.sure) this.cam = { ...this.goal, sure: true };
+  }
+  see(flat, world, t) {
+    this.learn(flat, world, t); const c = this.cam, up = tip(world, this.lean), fresh = t - this.seen > 500; if (this.goal) { c.a = lerp(c.a, this.goal.a, .08); c.h = lerp(c.h, this.goal.h, .08); }
+    const size = reach(flat, tip(world, this.lean - c.a)), hip = [0, 1].map(k => (ray(flat[23])[k] + ray(flat[24])[k]) / 2), along = hip[1] * sin(c.a) + cos(c.a); this.cut = max(...FEET.flat().map(i => flat[i].y)) > .985;
+    const feet = FEET.map(f => { const on = f.filter(i => shown(flat[i])); return on.length > 1 ? { z: mean(on.map(i => onFloor(ray(flat[i])[1], RISE[i], c))), u: mean(on.map(i => ray(flat[i])[0])), off: mean(on.map(i => up[i].z)) * this.grip } : null; }), est = c.sure ? feet.filter(f => f && f.z > .3 && f.z < 9).map(f => f.z - f.off).sort((a, b) => a - b) : [];
+    let z = size ? size * along * this.grip : this.z; if (est.length) { const near = est[0] + (est.length > 1 ? min(.06, (est[1] - est[0]) / 2) : 0); if (size) this.grip = lerp(this.grip, clamp(near / (size * along), .7, 1.4), .08); z = est.length > 1 ? near : (near + z) / 2; }
+    this.z = fresh ? z : lerp(this.z, z, .45); const x = hip[0] * this.z / along; this.x = fresh ? x : lerp(this.x, x, .7); this.feet = feet.map((f, i) => f && c.sure ? [f.u * f.z / (ray(flat[FEET[i][0]])[1] * sin(c.a) + cos(c.a)), clamp(f.z, this.z - .5, this.z + .5)] : [this.x, this.z]); this.seen = t;
+  }
+}
+
+// ---------- the picture ----------
+const GLSL = '#version 300 es\nprecision highp float;\n', EYE = `const vec2 K = vec2(${F / W}, ${F / H}); vec3 eye(vec3 p, vec3 c) { float d = c.x - p.y; return vec3(p.x, d * c.y + p.z * c.z, p.z * c.y - d * c.z); }\n`; // c: camera height, then the cosine and sine of its tilt
+const WHOLE = GLSL + 'uniform float flip; out vec2 uv; void main() { uv = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(uv.x * 2. - 1., (1. - 2. * uv.y) * flip, 0, 1); }';
+const LOOKS = {
+  plain: [WHOLE, 'uniform sampler2D pic; in vec2 uv; out vec4 o; void main() { vec4 c = texture(pic, uv); o = vec4(c.rgb * c.a, c.a); }'],
+  // The tracker's outline is rough. Each pixel near it takes the average outline of nearby pixels of the same colour, which pulls the edge onto the real one.
+  cut: [WHOLE, `uniform sampler2D pic, rough; in vec2 uv; out vec4 o; const vec2 px = vec2(${1 / W}, ${1 / H});
+    void main() { vec3 c = texture(pic, uv).rgb; float lo = 1., hi = 0.; for (int i = 0; i < 9; i++) { float m = texture(rough, uv + vec2(i % 3 - 1, i / 3 - 1) * 12. * px).r; lo = min(lo, m); hi = max(hi, m); }
+      if (hi < .03) { o = vec4(.5, .5, .5, 0); return; } if (lo > .97) { o = vec4(c, 1); return; }
+      float a = 0., w = 0., wi = 1e-4; vec3 inner = vec3(0); for (int y = -6; y <= 6; y++) for (int x = -6; x <= 6; x++) { vec2 q = uv + vec2(x, y) * 2. * px; vec3 t = texture(pic, q).rgb, d = t - c; float m = texture(rough, q).r, r = float(x * x + y * y), g = exp(-dot(d, d) * 110. - r * .045), k = smoothstep(.75, .98, m) * exp(-r * .06); a += g * m; w += g; inner += k * t; wi += k; }
+      a = smoothstep(.36, .74, a / w); o = vec4(wi > .01 ? mix(inner / wi, c, smoothstep(.55, 1., a)) : c, a); }`],
+  send: [WHOLE, `uniform sampler2D pic; uniform float number, check; in vec2 uv; out vec4 o; void main() { float y = uv.y * ${OUT}.; if (y < ${OH}.) o = vec4(texture(pic, vec2(uv.x, y / ${OH}.)).rgb, 1); else if (y < ${OH * 2}.) o = vec4(vec3(texture(pic, vec2(uv.x, y / ${OH}. - 1.)).a), 1); else { int i = int(uv.x * 15.); o = vec4(vec3(float(i < 12 ? int(number) >> i & 1 : int(check) >> (i - 12) & 1)), 1); } }`],
+  // The visitor is a flat cut-out standing upright on your floor. Every point of it goes from their camera's view to its real place in metres, and from there into your camera's view.
+  guest: [GLSL + EYE + 'uniform vec3 mine, theirs; uniform vec4 box; uniform vec3 at; out vec3 from; out float tall; void main() { vec2 p = mix(box.xy, box.zw, vec2(gl_VertexID & 1, gl_VertexID >> 1)); tall = p.y; from = eye(vec3(p, at.x), theirs); vec3 m = eye(vec3(p.x + at.z, p.y, at.y), mine); gl_Position = vec4(m.xy * 2. * K * vec2(1, -1), 0, m.z); }',
+    EYE + `uniform sampler2D pic; uniform vec3 light; uniform float show; in vec3 from; in float tall; out vec4 o; void main() { vec2 p = .5 + from.xy / from.z * K; if (from.z < .05 || p != clamp(p, 0., 1.)) discard; float y = clamp(p.y, .003, .997) * ${OH / OUT};
+      float a = smoothstep(.12, .88, texture(pic, vec2(p.x, y + ${OH / OUT})).r) * smoothstep(0., .04, p.x) * smoothstep(1., .96, p.x) * smoothstep(0., .02, p.y), line = show * 2.4 - .2, beam = show < 1. ? exp(-pow((tall - line) / .035, 2.)) : 0.; a *= show < 1. ? smoothstep(line + .02, line - .02, tall) : 1.;
+      vec3 c = min(texture(pic, vec2(p.x, y)).rgb * light, 1.); float glow = beam * smoothstep(.02, .5, texture(pic, vec2(p.x, y + ${OH / OUT})).r); o = vec4(mix(c, vec3(.75, .93, 1), glow) * max(a, glow), max(a, glow)); }`],
+  shade: [GLSL + EYE + 'uniform vec3 mine; uniform vec4 box; out vec2 p; void main() { p = mix(box.xy, box.zw, vec2(gl_VertexID & 1, gl_VertexID >> 1)); vec3 m = eye(vec3(p.x, 0, p.y), mine); gl_Position = vec4(m.xy * 2. * K * vec2(1, -1), 0, m.z); }',
+    'uniform vec4 feet; uniform vec3 mid; in vec2 p; out vec4 o; float spot(vec2 d, float r) { return exp(-dot(d, d) / r / r); } void main() { o = vec4(0, 0, 0, min(.72, .5 * spot(p - feet.xy, .12) + .5 * spot(p - feet.zw, .12) + .34 * spot(p - mid.xy, .3)) * mid.z); }'] };
+class Painter {
+  constructor() {
+    const c = this.c = document.createElement('canvas'); c.width = W; c.height = OUT; const gl = this.gl = c.getContext('webgl2', { alpha: false, antialias: false }); if (!gl) throw new Error('this browser has no WebGL 2'); this.looks = {};
+    for (const [name, [v, f]] of Object.entries(LOOKS)) { const p = gl.createProgram(); for (const [type, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, f.startsWith('#') ? f : GLSL + f]]) { const h = gl.createShader(type); gl.shaderSource(h, s); gl.compileShader(h); if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(name + ': ' + gl.getShaderInfoLog(h)); gl.attachShader(p, h); } gl.linkProgram(p); this.looks[name] = p; }
+    const tex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); for (const [k, x] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, x); return t; };
+    [this.room, this.rough, this.me, this.friend] = [tex(), tex(), tex(), tex()]; gl.bindTexture(gl.TEXTURE_2D, this.me); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); this.desk = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.desk); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.me, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  load(t, pic, w, h) { const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, t); if (w) gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, pic); else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, pic); }
+  draw(name, set) { const gl = this.gl, p = this.looks[name]; let unit = 0; gl.useProgram(p); for (const [k, v] of Object.entries(set)) { const u = gl.getUniformLocation(p, k); if (v instanceof WebGLTexture) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, v); gl.uniform1i(u, unit++); } else if (Array.isArray(v)) gl[`uniform${v.length}fv`](u, v); else gl.uniform1f(u, v); } gl.activeTexture(gl.TEXTURE0); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+  to(target, w, h) { const gl = this.gl; gl.bindFramebuffer(gl.FRAMEBUFFER, target); gl.viewport(0, target ? 0 : OUT - h, w, h); }
+}
+
+// ---------- one side of the call ----------
+const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task';
+class Side {
+  constructor(tall, place = 1) { Object.assign(this, { body: new Body(tall), place, paint: new Painter(), full: layer(W, H), small: layer(SW, SH), tiny: layer(32, 18, true), code: layer(60, 4, true), out: layer(OW, OUT), view: layer(W, H), rough: new Uint8Array(SW * SH), n: 0, found: false, light: [.5, .5, .5], show: 0, friend: null, sendNote: null }); }
+  async open(source) { this.source = source; const { FilesetResolver, PoseLandmarker } = await import(TOOLS + '/vision_bundle.mjs'); this.tracker = await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(TOOLS + '/wasm'), { baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' }, runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: true }); return this; }
+  look(t) { // find yourself in the newest camera picture and cut yourself out of it
+    const s = this.source, sw = s.videoWidth || s.width, sh = s.videoHeight || s.height, fit = max(W / sw, H / sh), { paint, rough } = this; this.full.drawImage(s, (W - sw * fit) / 2, (H - sh * fit) / 2, sw * fit, sh * fit); this.small.drawImage(this.full.canvas, 0, 0, SW, SH);
+    const r = this.tracker.detectForVideo(this.small.canvas, t), m = r.segmentationMasks?.[0]; this.found = !!r.landmarks?.length; if (this.found) this.body.see(r.landmarks[0], r.worldLandmarks[0], t);
+    if (m && this.found) { const a = m.getAsFloat32Array(); for (let i = 0; i < a.length; i++) rough[i] = a[i] * 178 + rough[i] * .3; } else rough.fill(0); r.segmentationMasks?.forEach(m => m.close());
+    paint.load(paint.room, this.full.canvas); paint.load(paint.rough, rough, SW, SH); const { gl } = paint; gl.disable(gl.BLEND); paint.to(paint.desk, W, H); paint.draw('cut', { pic: paint.room, rough: paint.rough, flip: -1 });
+    if (this.n % 15 === 0) { this.tiny.drawImage(this.small.canvas, 0, 0, 32, 18); const d = this.tiny.getImageData(0, 0, 32, 18).data, c = [1, 1, 1]; let k = 3; for (let i = 0; i < 576; i++) if (rough[(i / 32 | 0) * 20 * SW + 10 * SW + i % 32 * 20 + 10] < 40) { for (let j = 0; j < 3; j++) c[j] += d[i * 4 + j] / 255; k++; } this.light = c.map((v, j) => lerp(this.n ? this.light[j] : v / k, v / k, .3)); }
+  }
+  send() { // draw the picture that goes to your friend, and the numbers that go with it
+    const n = this.n = (this.n + 1) % 4096, { paint, body: b } = this; let ones = 0; for (let i = 0; i < 12; i++) ones += n >> i & 1; paint.to(null, OW, OUT); paint.draw('send', { pic: paint.me, number: n, check: ones & 7, flip: 1 }); this.out.drawImage(paint.c, 0, 0, OW, OUT, 0, 0, OW, OUT);
+    this.sendNote?.({ n, on: this.found, x: b.x, z: b.z, cut: b.cut, feet: b.feet, cam: { ...b.cam }, light: this.light });
+  }
+  meet() { // the newest picture of your friend that has its numbers
+    const f = this.friend, v = f?.pic, w = v?.videoWidth || v?.width, h = v?.videoHeight || v?.height; if (!w || v.readyState < 2) return f?.now; this.code.drawImage(v, 0, h * (1 - CODE / OUT), w, h * CODE / OUT, 0, 0, 60, 4); const d = this.code.getImageData(0, 0, 60, 4).data; let n = 0, ones = 0, check = 0;
+    for (let i = 0; i < 15; i++) { const bit = d[(120 + i * 4 + 2) * 4] > 127 ? 1 : 0; if (i < 12) { n |= bit << i; ones += bit; } else check |= bit << (i - 12); } const note = (ones & 7) === check && f.notes.get(n); if (note && note !== f.now) { this.paint.load(this.paint.friend, v); f.now = note; f.fresh = this.t; } return f.now;
+  }
+  stand(note) { // where your friend goes in your room
+    const b = this.body, base = { h: .9, a: 0 }, both = b.cam.sure && note.cam.sure, mine = b.cam.sure ? b.cam : note.cam.sure ? note.cam : base, theirs = both ? note.cam : mine; let z = note.z;
+    const gap = this.place * lerp(.34, .85, smooth((min(z, this.found ? b.z : z) - .8) / 1.1)), v = H / 2 / F; // side by side, closer together when you both sit at your laptops
+    if (note.cut) { const s = z / (v * sin(theirs.a) + cos(theirs.a)), end = theirs.h - s * (v * cos(theirs.a) - sin(theirs.a)), k = v * cos(mine.a) - sin(mine.a); if (mine.h > end && k > .02) z = min(z, (mine.h - end) * (cos(mine.a) + v * sin(mine.a)) / k); } // if their legs are out of their picture, keep that edge out of yours
+    return { mine: [mine.h, cos(mine.a), sin(mine.a)], theirs: [theirs.h, cos(theirs.a), sin(theirs.a)], from: note.z, z, gap, floor: both && !note.cut };
+  }
+  picture(note, dt) { // your room, your friend's shadow, and then the two of you, farthest first
+    const { paint, body: b } = this, { gl } = paint; paint.to(null, W, H); gl.disable(gl.BLEND); paint.draw('plain', { pic: paint.room, flip: 1 }); gl.enable(gl.BLEND); const here = note?.on && this.t - this.friend.fresh < 2000; this.show = clamp(this.show + (here ? dt / 900 : -dt / 500), 0, 1); // no new picture for two seconds counts as gone
+    if (note && this.show > 0) {
+      const s = this.stand(note), x = note.x + s.gap, dz = s.z - s.from, me = () => this.found && paint.draw('plain', { pic: paint.me, flip: 1 }), w = s.from * .75, light = this.light.map((c, i) => clamp((c / note.light[i]) ** .5, .65, 1.5)); this.front = s.z < b.z - (this.front ? -.04 : .04);
+      const friend = () => paint.draw('guest', { pic: paint.friend, mine: s.mine, theirs: s.theirs, box: [-w, -.6, w, 3.2], at: [s.from, s.z, s.gap], light, show: this.show }); if (s.floor) paint.draw('shade', { mine: s.mine, box: [x - .9, s.z - .8, x + .9, s.z + .8], feet: note.feet.flatMap(([fx, fz]) => [fx + s.gap, fz + dz]), mid: [x, s.z, smooth(this.show * 2)] }); if (this.front) { me(); friend(); } else { friend(); me(); } this.last = s;
+    }
+    this.view.setTransform(-1, 0, 0, 1, W, 0); this.view.drawImage(paint.c, 0, 0, W, H, 0, 0, W, H); // like a mirror
+  }
+  step(t) { const dt = min(100, t - (this.t || t)); this.t = t; this.look(t); this.send(); this.picture(this.meet(), dt); }
+}
+window.comeOver = { Side };
+
+// ---------- the page ----------
+const $ = id => document.getElementById(id), panel = $('panel'), say = html => { panel.innerHTML = html; panel.hidden = !html; }, hint = s => { if ($('hint').textContent !== s) $('hint').textContent = s; };
+const LETTERS = 'abcdefghjkmnpqrstuvwxyz23456789', newCode = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b, i) => (i === 4 ? '-' : '') + LETTERS[b % 31]).join(''), CODED = /^[a-z0-9]{4}-?[a-z0-9]{4}$/i;
+let side, me, stage = '', since = 0, tape, shot = 0;
+const go = s => { stage = s; since = performance.now(); };
+const bell = (() => { // the sound of someone arriving, made here so nothing has to load
+  const rate = 22050, n = round(rate * 1.4), d = new DataView(new ArrayBuffer(44 + n * 2)), put = (at, s) => [...s].forEach((c, i) => d.setUint8(at + i, c.charCodeAt(0))); put(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); put(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, rate, true); d.setUint32(28, rate * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); put(36, 'data'); d.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) d.setInt16(44 + i * 2, 32767 * [392, 587, 880].reduce((v, f, k) => { const t = i / rate - k * .13; return t > 0 ? v + .09 * sin(2 * Math.PI * f * t) * min(t / .03, Math.exp(-6 * (t - .03))) : v; }, 0), true); return new Audio(URL.createObjectURL(new Blob([d], { type: 'audio/wav' })));
+})(), chime = () => { bell.currentTime = 0; bell.play().catch(() => {}); };
+async function begin(place, talk) { // camera, microphone, body tracker
+  const video = { width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: 30 }, facingMode: 'user' }, ask = audio => navigator.mediaDevices.getUserMedia({ video, audio }); const tall = +$('tall').value; try { localStorage.tall = tall; } catch {}
+  say(`<p>Asking for the camera${talk ? ' and microphone' : ''}.</p>`); me = await ask(talk && { echoCancellation: true, noiseSuppression: true }).catch(e => { if (talk && e.name === 'NotFoundError') return ask(false); throw e; });
+  const v = document.createElement('video'); v.muted = v.playsInline = true; v.srcObject = me; await v.play(); say('<p>Loading the body tracker. About 10 seconds the first time.</p>'); side = new Side(tall, place); side.view = $('c').getContext('2d'); await side.open(v); say(''); go('floor');
+  let fresh = true, last = 0, seen = 0, broke = 0; const ear = v.requestVideoFrameCallback && (() => { fresh = true; v.requestVideoFrameCallback(ear); }); if (ear) ear(); me.getVideoTracks()[0].onended = () => say('<p>The camera stopped. Reload the page to start again.</p>');
+  (function loop() { // every new camera picture, and four times a second if the camera hangs, so your friend keeps moving
+    requestAnimationFrame(loop); const t = performance.now(); if (v.readyState < 2 || t - last < (!ear ? 32 : fresh ? 0 : 250)) return; if (fresh || t - last > 1000) seen = t; fresh = false; last = t;
+    try { side.step(t); broke = 0; } catch (e) { if (!broke++) console.error(e); if (broke === 30) say('<p>The picture stopped working. Reload the page to start again.</p>'); } if (ear && t - seen > 3000) hint('The camera froze. Reload the page.'); else guide();
+  })();
+}
+function guide() { // one short instruction at a time, big enough to read from across the room
+  const t = (performance.now() - since) / 1000, b = side.body, left = n => max(1, Math.ceil(n - t));
+  if (shot) { const s = (performance.now() - shot) / 1000; hint(s < 3 ? String(3 - Math.floor(s)) : ''); if (s > 3) { shot = 0; side.view.canvas.toBlob(p => { const a = document.createElement('a'); a.href = URL.createObjectURL(p); a.download = 'come-over.jpg'; a.click(); }, 'image/jpeg', .94); } return; }
+  if (stage === 'floor') { if (b.cam.sure) go(tape ? 'ready' : 'call'); else if (t > 40) { hint(''); go(tape ? 'ready' : 'call'); } else hint(!side.found ? 'Step into the picture.' : !b.cut ? 'Good. Walk around a little.' : t < 10 ? 'Back up until your feet show.' : t < 20 ? 'Tip your screen down a little.' : 'No room to back up? Press space.'); }
+  else if (stage === 'call') hint(side.friend?.now ? (t < 5 ? (side.last?.floor ? 'Good. Walk around each other.' : 'Scoot over so you both fit.') : '') : t < 4 ? 'Good. Your friend can come in now.' : '');
+  else if (stage === 'ready') { if (!side.found) { since = performance.now(); hint('Step into the picture.'); } else if (t < 3) hint(`Recording you in ${left(3)}.`); else roll(); }
+  else if (stage === 'tape') { hint(`Walk around. ${left(12)}`); if (t > 12) { side.sendNote = null; go('wait'); } }
+  else if (stage === 'wait') { hint(''); if (t > .5) tape.length > 20 ? replay() : go('ready'); }
+  else if (stage === 'together') hint(t < 6 ? 'Now go stand next to yourself.' : t < 10 ? 'P takes a photo.' : t < 14 ? 'R records again.' : '');
+}
+const KIND = (c => { c.width = c.height = 1; return c.toDataURL('image/webp').startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg'; })(document.createElement('canvas'));
+function roll() { // trying it alone: record yourself, one picture at a time
+  const start = performance.now(), shots = tape = []; side.friend = null; side.show = 0; side.sendNote = n => { const t = performance.now() - start; side.out.canvas.toBlob(pic => pic && shots.push({ t, n, pic }), KIND, .9); }; go('tape');
+}
+function replay() { // then let that recording walk in, over and over
+  const shots = tape.sort((a, b) => a.t - b.t), end = shots.at(-1).t, friend = side.friend = { pic: null, notes: new Map(shots.map(({ t, n }) => [n.n, { ...n, on: n.on && t < end - 700 }])) }, start = performance.now(); let at = -1; chime(); go('together');
+  (function next() { if (side.friend !== friend) return friend.pic?.close(); const t = (performance.now() - start) % end, i = max(0, shots.findLastIndex(s => s.t <= t)); if (i === at) return requestAnimationFrame(next); at = i; createImageBitmap(shots[i].pic).then(p => { friend.pic?.close(); friend.pic = p; next(); }, next); })();
+}
+async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.now?.on || say(`<p>${why(e)}</p>`)); return p; } // once you are connected, the meeting server no longer matters
+function meet(data, call) { // numbers travel on one line, picture and voice on the other
+  const friend = side.friend ||= { pic: null, notes: new Map() }, gone = () => { if (side.friend === friend && friend.now) friend.now = { ...friend.now, on: false }; friend.pic = null; hint('They left.'); go('over'); };
+  if (data) { data.on('open', () => { side.sendNote = n => data.open && data.send(n); }); data.on('data', n => { if (!n?.cam || !n.feet || !n.light) return; friend.notes.set(n.n, n); if (friend.notes.size > 400) friend.notes.delete(friend.notes.keys().next().value); }); data.on('close', gone); }
+  if (call) { call.on('stream', s => { if (friend.pic) return; const v = document.createElement('video'); v.autoplay = v.playsInline = true; v.srcObject = s; v.play(); friend.pic = v; say(''); chime(); go(side.body.cam.sure ? 'call' : 'floor'); }); call.on('close', gone); setTimeout(() => call.peerConnection?.getSenders().filter(s => s.track?.kind === 'video').forEach(s => { const p = s.getParameters(); if (p.encodings?.[0]) { p.encodings[0].maxBitrate = 6e6; p.degradationPreference = 'maintain-resolution'; s.setParameters(p).catch(() => {}); } }), 1500); }
+}
+const sharp = { sdpTransform: sdp => sdp.replace(/a=rtpmap:(\d+) VP8\/90000\r\n/g, (line, n) => `${line}a=fmtp:${n} x-google-start-bitrate=3000;x-google-max-bitrate=6000\r\n`) }; // start sharp instead of warming up
+const outgoing = () => new MediaStream([...side.out.canvas.captureStream(30).getVideoTracks(), ...me.getAudioTracks()]);
+async function invite() {
+  await begin(1, true); const code = newCode(), peer = await online('come-over-' + code), web = location.protocol.startsWith('http'); say(web ? `<p>Send your friend this link:</p><p class="code">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code:</p><p class="code">${code}</p>`);
+  peer.on('connection', d => meet(d)); peer.on('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+}
+async function join(code) { code = code.trim().toLowerCase().replace(/^(.{4})-?/, '$1-'); await begin(-1, true); const peer = await online(), to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp)); }
+const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.' })[e.type || e.name] || 'It could not start: ' + e.message;
+const press = (id, f) => { $(id).onclick = () => { const t = $('tall'); if (!t.value) { t.focus(); t.setCustomValidity('Pick your height first. It sets your real size.'); t.reportValidity(); return; } f().catch(e => say(`<p>${why(e)}</p>`)); }; };
+if (!window.__test) {
+  let last; try { last = localStorage.tall; } catch {} $('tall').innerHTML = '<option value="">Pick one</option>' + Array.from({ length: 31 }, (_, i) => { const n = 50 + i, m = (n * .0254).toFixed(3); return `<option value="${m}"${m === (+last || 0).toFixed(3) ? ' selected' : ''}>${n / 12 | 0}′${n % 12}″ (${round(n * 2.54)} cm)</option>`; }).join(''); $('tall').onchange = () => $('tall').setCustomValidity('');
+  press('invite', invite); press('solo', () => { tape = []; return begin(1, false); }); press('join', async () => { $('ways').innerHTML = '<input id="code" aria-label="Code from your friend" placeholder="abcd-2345" autocomplete="off" spellcheck="false"><button id="in">Come in</button>'; $('code').focus(); press('in', async () => { const c = $('code'); if (CODED.test(c.value.trim())) return join(c.value); c.setCustomValidity('A code looks like abcd-2345.'); c.reportValidity(); }); $('code').oninput = () => $('code').setCustomValidity(''); $('code').onkeydown = e => { if (e.key === 'Enter') $('in').click(); }; });
+  const code = location.hash.slice(1); if (CODED.test(code)) { $('ways').innerHTML = '<button id="in">Come in</button>'; press('in', () => join(code)); }
+  addEventListener('keydown', e => { if (!side || e.metaKey || e.ctrlKey) return; if (e.key.toLowerCase() === 'p') shot = performance.now(); if (e.key.toLowerCase() === 'r' && stage === 'together') go('ready'); if (e.key === ' ' && stage === 'floor') { e.preventDefault(); go(tape ? 'ready' : 'call'); } });
+}
+</script>
+</body>
+</html>

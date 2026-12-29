@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Come over</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #14130f; color: #f6f3ea; font: 500 18px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden }
+  canvas { position: fixed; inset: 0; margin: auto; width: 100vw; height: 100vh; object-fit: contain }
+  #panel { position: fixed; left: 6vw; bottom: 8vh; max-width: 33em }
+  #panel h1 { font-size: clamp(44px, 7vw, 96px); line-height: 1; letter-spacing: -.035em; margin: 0 0 .3em; font-weight: 700 }
+  #panel p { margin: 0 0 1.1em; color: #d8d3c5 }
+  #panel .small { font-size: 14px; color: #a8a294 }
+  #panel .code { font: 700 clamp(34px, 5vw, 60px)/1.1 ui-monospace, Menlo, monospace; color: #f6f3ea; user-select: all; overflow-wrap: anywhere }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 1.1em }
+  button, select, input { font: inherit; font-weight: 700; padding: .7em 1.2em; border: 0; border-radius: 0; background: #f6f3ea; color: #14130f }
+  button { cursor: pointer } button.plain, select, input { background: #37342b; color: #f6f3ea } input { width: 9em; font-family: ui-monospace, Menlo, monospace }
+  :focus-visible { outline: 3px solid #ffb84d; outline-offset: 3px }
+  #hint { position: fixed; left: 4vw; right: 4vw; top: 5vh; text-align: center; font-size: clamp(24px, 6.4vw, 104px); line-height: 1.05; font-weight: 700; letter-spacing: -.02em; text-shadow: 0 2px 24px rgba(0,0,0,.75); pointer-events: none }
+  #note { position: fixed; left: 0; right: 0; bottom: 3vh; text-align: center; font-weight: 700; text-shadow: 0 1px 10px rgba(0,0,0,.9); pointer-events: none }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<div id="hint" role="status"></div>
+<div id="note"></div>
+<div id="panel">
+  <h1>Come over.</h1>
+  <p>A friend far away walks into your room. They are their real size, they stand on your floor, and you can walk around each other. You each need a laptop, some space and a light on.</p>
+  <div class="row"><label for="tall">Your height</label><select id="tall"></select></div>
+  <div class="row" id="ways"><button id="invite">Invite a friend</button><button id="join" class="plain">I have a code</button><button id="solo" class="plain">Try it alone</button></div>
+  <p class="small">Your friend sees only you, not your room. The call is encrypted and never recorded.</p>
+</div>
+<script type="module">
+// Each side is one ordinary webcam. The page learns your empty room, cuts you out of every picture, works out where you stand in metres, and stands your friend on your floor.
+const W = 1280, H = 720, F = .87 * W, SW = 640, SH = 360; // F: focal length of a typical laptop camera, in pixels
+const TALL = 1620; // the recording: the person in colour, below that their outline, below that their shadow
+const OW = 960, OH = 540, CODE = 40, OUT = OH * 2 + CODE; // a call: the person in colour, below that their outline, below that the picture's number as black and white squares
+const { sin, cos, min, max, abs, hypot, exp, round } = Math, clamp = (x, a, b) => min(b, max(a, x)), lerp = (a, b, t) => a + (b - a) * t, smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length, middle = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+
+//CORE
+
+//THREADS
+
+//GPU
+
+//PAINTER
+
+//TAPE
+
+//SIDE
+
+//PAGE
+</script>
+</body>
+</html>

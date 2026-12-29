@@ -1,0 +1,2 @@
+import fs from 'node:fs'; import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2] || '{}');
+await drive({ limit: +process.env.LIMIT || 100000, run: async p => { const r = await p.eval(`import('/duo.js').then(m => m.duo(${JSON.stringify(o)}))`); console.log(JSON.stringify(r.out, null, 1).replace(/\n\s+(?=[\d\]])/g, ' ')); delete r.out; console.log(JSON.stringify(r)); } }); process.exit(0);

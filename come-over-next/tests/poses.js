@@ -1,0 +1,12 @@
+// Empty rooms seen from many camera heights and tilts, with the room model's distances saved, so the floor finder can be tested without a browser.
+import * as R from '/rig.js'; import * as Rooms from '/rooms.js'; const { THREE, W, H, F } = R;
+export async function poses({ list, tag = 'p' }) {
+  const w = window.comeOver.thread(window.comeOver.surveyor), next = f => new Promise(k => { w.onmessage = e => { if (e.data.got) return; k(e.data); }; f(); }); let q = await next(() => w.postMessage(window.comeOver.DEPTHS)); if (q.error) return q;
+  const r = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); r.setSize(W, H, false); r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap; r.toneMapping = THREE.ACESFilmicToneMapping; const dots = R.noise(256), rooms = {}, out = [];
+  for (const n of ['living', 'other']) { const s = new THREE.Scene(); Rooms[n](s, { shadows: true }); rooms[n] = s; } const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d'), ray = new THREE.Raycaster();
+  for (const [room, h, a] of list) { const s = rooms[room], eye = R.eye({ height: h, pitch: a }); r.render(s, eye); await new Promise(k => setTimeout(k, 30)); r.render(s, eye); g.globalCompositeOperation = 'source-over'; g.globalAlpha = 1; g.drawImage(r.domElement, 0, 0); g.globalCompositeOperation = 'overlay'; g.globalAlpha = .08; for (let x = -Math.random() * 256; x < W; x += 256) for (let y = -Math.random() * 256; y < H; y += 256) g.drawImage(dots, x, y);
+    const blob = await new Promise(k => c.toBlob(k, 'image/jpeg', .93)), id = `${tag}-${room}-${h}-${a}`; await fetch(`/${id}.jpg`, { method: 'POST', body: blob }); const pic = await createImageBitmap(blob); q = await next(() => w.postMessage({ pic, size: [518, 294], kx: W / F, ky: H / F }, [pic])); if (q.error) return q;
+    await fetch(`/${id}.bin`, { method: 'POST', body: q.deep.buffer }); const ratio = [], fwd = new THREE.Vector3(); eye.getWorldDirection(fwd); for (let j = 1; j < 18; j++) for (let i = 1; i < 32; i++) { ray.setFromCamera(new THREE.Vector2(i / 16 - 1, 1 - j / 9), eye); const hit = ray.intersectObjects(s.children, true).find(h => h.object.visible); if (!hit) continue; const d = hit.point.clone().sub(eye.position).dot(fwd), p = q.deep[(j / 18 * 294 | 0) * 518 + (i / 32 * 518 | 0)]; if (d > .3 && d < 9) ratio.push(d / p); } ratio.sort((x, y) => x - y);
+    out.push({ id, room, h, a, k: ratio[ratio.length >> 1], floor: q.floor, tilt: q.tilt, sure: q.sure }); }
+  return out;
+}

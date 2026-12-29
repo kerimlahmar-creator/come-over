@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><canvas id="c"></canvas><script type="module">
+const W = 1280, H = 720, F = .87 * W, SW = 640, SH = 360, TALL = 1620, OW = 960, OH = 540, CODE = 40, OUT = OH * 2 + CODE;
+const { sin, cos, min, max, abs, hypot, exp, round, atan2 } = Math, clamp = (x, a, b) => min(b, max(a, x)), lerp = (a, b, t) => a + (b - a) * t, smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }, mean = a => a.reduce((x, y) => x + y, 0) / a.length, middle = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+//CORE
+//THREADS
+//GPU
+//PAINTER
+class Tester {
+  constructor() { this.paint = new Painter(W, H); this.cutter = new Scissors(this.paint); this.trail = new Trail(); }
+  async open() { const w = this.w = thread(watcher); await new Promise((k, no) => { w.onmessage = e => e.data.ready ? k() : no(new Error(e.data.error)); w.postMessage({ tools: TOOLS, model: MODEL, w: SW, h: SH }); }); return this; }
+  async track(c, t) { const r = await new Promise(k => { this.w.onmessage = e => k(e.data); this.w.postMessage({ id: 1, t, crop: [0, 0, 1, 1], pic: new VideoFrame(c, { timestamp: t * 1000 }) }); }); if (r.error) throw new Error(r.error); return { ...r, t }; }
+  async ahead(c, t) { (this.book ||= [null]).push(await this.track(c, t)); }
+  async feed(c, t) { // every: the tracker answers only every nth picture, that much later. wait: the picture is cut out once the answers before and after it are known
+    const pic = await createImageBitmap(c), n = this.count = (this.count || 0) + 1, E = this.every || 0, book = this.book ||= [null], r = this.last = book[n] ||= await this.track(c, t); if (r.moved) this.cutter.forget(); else if (r.anew?.length) { this.cutter.redo(r.anew); this.healed = (this.healed || 0) + r.anew.length; }
+    this.cutter.take(pic, [...(this.free ? [0, 0] : r.drift), 1, 1]); pic.close(); const upto = !E ? n : min(Math.ceil(n / E) * E, Math.floor((n + (this.wait ? 99 : this.lag)) / E) * E - E), answer = q => { const m = book[q]; return m?.flat && (m.said ||= { mask: m.mask, t: m.t, points: POINTS.map(i => [round(m.flat[i].x * W), round(m.flat[i].y * H), round(m.world[i].z * 100)]), spot: [] }); }, trail = this.trail; trail.b = answer(upto); trail.a = answer(upto - (E || 1));
+    const { mask, points, ways, late } = trail.b ? trail.at(t) : trail.a && this.wait && t - trail.a.t < 125 ? { ...trail.a, late: 0 } : {}; this.cutter.cut(mask, points, ways, late); }
+  peek(s, mul = 1, only = -1) { const p = this.paint; LOOKS.peek ||= 'uniform sampler2D pic; uniform float mul, only; void main() { vec4 c = texture(pic, uv) * mul; o = only < 0. ? vec4(c.rgb, 1) : vec4(vec3(c[int(only)]), 1); }'; p.gl.disable(p.gl.BLEND); p.to(null); p.draw('peek', { pic: s, mul, only }); return p.c; }
+  dress(them, room, edge, out) { // puts a cut-out into another room with one of the edge treatments
+    const p = this.paint, { gl } = p; this.d ||= { them: p.sheet(W, H), aura: [p.sheet(320, 180), p.sheet(320, 180)], room: p.sheet(W, H), none: p.sheet(4, 4), out: p.sheet(W, H), src: p.sheet(W, H) }; const d = this.d; gl.disable(gl.BLEND);
+    if (them) { p.load(d.src, them); } if (room) { p.load(d.room, room); gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); }
+    p.run('whole', d.them, { pic: them ? d.src : this.cutter.me[0] }); p.run('blur', d.aura[1], { pic: d.them, way: [1 / 320, 0], wide: 2.6 }); p.run('blur', d.aura[0], { pic: d.aura[1], way: [0, 1 / 180], wide: 2.6 });
+    p.run('all', d.out, { now: d.room, me: d.none, them: d.them, aura: d.aura[0], shadow: d.none, deep: d.none, mine: d.none, theirs: d.none, edge, push: 0, far: 0, here: 1, sweep: 0 }); if (out) this.read(out, d.out); return d.out; }
+  views() { const c = this.cutter; return { plate: [c.plate[0]], known: [c.plate[0], 1, 3], haze: [c.even, .5], guess: [c.guess[0]], raw: [c.guess[1]], mask: [c.mask], bones: [c.bones], wide: [c.wide[0]] }; }
+  read(out, s = this.cutter.me[0]) { const { gl } = this.paint; gl.bindFramebuffer(gl.FRAMEBUFFER, s.f); gl.readPixels(0, 0, s.w, s.h, gl.RGBA, gl.UNSIGNED_BYTE, out); }
+}
+window.comeOver = { Body, thread, surveyor, watcher, TOOLS, MODEL, DEPTHS, testSide: async (c, o = {}) => { const s = await new Tester().open(); Object.assign(s.cutter, o); s.every = o.every || 0; s.wait = !!o.wait; s.lag = o.lag || 0; return s; } };
+</script>

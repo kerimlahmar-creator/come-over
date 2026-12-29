@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; await drive({ out: 'seq', limit: 58000, run: async p => { for (const o of JSON.parse(process.argv[2])) console.log(JSON.stringify(o), JSON.stringify(await p.eval(`import('/room.js').then(m => m.room(${JSON.stringify(o)}))`))); } }); process.exit(0);

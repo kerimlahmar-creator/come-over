@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2] || '{}'); await drive({ page: '/blank', slot: o.slot ?? 3, limit: 110000, run: async p => { const t = Date.now(); console.log(await p.eval(`import('/cutfilm.js').then(m => m.${o.sound ? 'sound' : 'cutfilm'}(${JSON.stringify(o)}))`), (Date.now() - t) / 1000, 's'); } }); process.exit(0);

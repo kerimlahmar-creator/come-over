@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; await drive({ out: 'seq', limit: 58000, run: async p => { const r = await p.eval(`import('/speck.js').then(m => m.speck(${process.argv[2] || '{}'}))`); for (const s of r) { console.log(s.k, 'tape', s.note, 'specks', s.hits); for (const h of s.some) console.log('   ', h.join(' | ')); } } }); process.exit(0);

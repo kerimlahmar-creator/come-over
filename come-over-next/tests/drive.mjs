@@ -1,0 +1,23 @@
+// Serves the game plus my test files, opens them in a separate headless Chrome, runs one expression and prints what it returns.
+import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; import { spawn } from 'node:child_process';
+const HERE = path.dirname(new URL(import.meta.url).pathname), GAME = process.env.GAME || HERE + '/out/come-over-v1.html';
+const T = 'https://cdn.jsdelivr.net/npm/three@0.170.0/', MAP = `<script type="importmap">{"imports":{"three":"${T}build/three.module.js","three/addons/":"${T}examples/jsm/"}}</script>`;
+export async function drive({ page = '/test', swap = [], run, out = 'out', limit = 55000, args = [], slot = process.env.SLOT || 0 }) {
+  fs.mkdirSync(path.join(HERE, out), { recursive: true });
+  const srv = http.createServer((q, r) => { const u = new URL(q.url, 'http://x');
+    if (q.method === 'POST') { const p = []; q.on('data', d => p.push(d)); q.on('end', () => { fs.writeFileSync(path.join(HERE, out, path.basename(u.pathname)), Buffer.concat(p)); r.end('ok'); }); return; }
+    if (u.pathname === '/test') { r.setHeader('content-type', 'text/html'); return r.end(swap.reduce((s, [a, b]) => { if (!s.includes(a)) throw new Error('no ' + a); return s.replace(a, b); }, fs.readFileSync(GAME, 'utf8')).replace('<meta charset="utf-8">', `<meta charset="utf-8">${MAP}<script src="/boot.js"></script>`)); }
+    if (u.pathname === '/blank') { r.setHeader('content-type', 'text/html'); return r.end(`<!doctype html><meta charset="utf-8">${MAP}<body>`); }
+    let f = path.join(HERE, path.basename(u.pathname)); if (!fs.existsSync(f)) f = path.join(HERE, out, path.basename(u.pathname)); if (!fs.existsSync(f)) { r.statusCode = 404; return r.end(); } r.setHeader('content-type', f.endsWith('.js') ? 'text/javascript' : 'application/octet-stream'); r.end(fs.readFileSync(f)); });
+  await new Promise(k => srv.listen(0, '127.0.0.1', k)); const port = srv.address().port;
+  process.on('uncaughtException', e => { console.log('FAILED', e.message.slice(0, 500)); chrome?.kill(); process.exit(3); }); const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${HERE}/profile-${slot}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--mute-audio', '--window-size=1280,807', ...args, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const stop = () => { chrome.kill(); srv.close(); srv.closeAllConnections?.(); }, timer = setTimeout(() => { console.log('TIME LIMIT'); stop(); process.exit(2); }, limit);
+  const url = await new Promise((k, no) => { let s = ''; chrome.stderr.on('data', d => { s += d; const m = s.match(/ws:\/\/\S+/); if (m) k(m[0]); }); chrome.on('exit', c => no(new Error('chrome exit ' + c + s.slice(-400)))); });
+  const ws = new WebSocket(url); await new Promise((k, no) => { ws.onopen = k; ws.onerror = e => no(new Error('ws ' + e.message)); });
+  let id = 0; const wait = new Map(); let session; ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id) { const w = wait.get(m.id); wait.delete(m.id); m.error ? w[1](new Error(m.error.message)) : w[0](m.result); } else if (m.method === 'Runtime.consoleAPICalled') { const t = m.params.args.map(a => a.value ?? a.description ?? '').join(' '); if (!/gl_context|OpenGL error checking|XNNPACK|inference_feedback|landmark_projection|face_landmarker|GL version/.test(t)) console.log('·', t.slice(0, 700)); } else if (m.method === 'Runtime.exceptionThrown') console.log('! ', (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text).slice(0, 700)); };
+  const send = (method, params = {}) => new Promise((k, no) => { wait.set(++id, [k, no]); ws.send(JSON.stringify({ id, method, params, sessionId: session })); });
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' }); session = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+  await send('Runtime.enable'); await send('Page.enable'); await send('Page.navigate', { url: `http://localhost:${port}${page}` }); await new Promise(k => setTimeout(k, 700));
+  const shot = async name => fs.writeFileSync(path.join(HERE, out, name), Buffer.from((await send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  try { return await run({ shot, send, eval: async s => { const r = await send('Runtime.evaluate', { expression: s, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; } }); } finally { clearTimeout(timer); stop(); }
+}

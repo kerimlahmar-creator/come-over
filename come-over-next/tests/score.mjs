@@ -1,0 +1,1 @@
+import fs from 'node:fs'; import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2]); await drive({ out: 'seq', limit: +process.env.LIMIT || 100000, run: async p => { const r = await p.eval(`import('/score.js').then(m => m.score(${JSON.stringify(o)}))`); console.log(o.tag || o.engine, o.name, JSON.stringify(r)); } }); process.exit(0);

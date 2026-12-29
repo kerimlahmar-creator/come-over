@@ -1,0 +1,9 @@
+// Drives the page's own Side by hand, one filmed picture at a time, so every inner step can be looked at.
+const pad = n => String(n).padStart(4, '0'), pic = async u => createImageBitmap(await (await fetch(u)).blob());
+export const save = async (c, n, q = .92) => { const b = await new Promise(k => c.toBlob(k, 'image/jpeg', q)); await fetch('/' + n, { method: 'POST', body: b }); };
+export async function open({ name, tall = 1.76, place = 0, ruler = true }) {
+  const { Side } = window.comeOver, side = Object.assign(new Side(tall, place), { clear: true }), canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720; const g = canvas.getContext('2d'); await side.open(canvas); let clock = 1000;
+  const lab = { side, clock: () => clock, at: null, async feed(n, dt = 1000 / 30, from = name) { g.drawImage(await pic(`/${from}-${pad(n)}.jpg`), 0, 0); clock += dt; const done = new Promise(k => { lab.tell = k; }); side.look(clock); await done; }, async room(k = 40) { while (ruler && !side.canMeasure) await new Promise(r => setTimeout(r, 50)); for (let i = 0; i < k; i++) await lab.feed(i % 28 + 1); while (ruler && !side.deep) await new Promise(r => setTimeout(r, 30)); }, shot: n => save(side.view.canvas, n),
+    async peek(s, n, mul = 1, only = -1) { const p = side.paint; p.looks.peek || (window.comeOver.LOOKS.peek = 'uniform sampler2D pic; uniform float mul, only; void main() { vec4 c = texture(pic, uv) * mul; o = only < 0. ? vec4(c.rgb, 1) : vec4(vec3(c[int(only)]), 1); }'); p.gl.disable(p.gl.BLEND); p.to(null, [0, 0, 1280, 720]); p.draw('peek', { pic: s, mul, only }); const c = document.createElement('canvas'); c.width = 1280; c.height = 720; c.getContext('2d').drawImage(p.c, 0, 0); await save(c, n); } };
+  const seen = side.seen; side.seen = function (r) { seen.call(side, r); lab.last = r; lab.tell?.(); }; return lab;
+}

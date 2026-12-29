@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2]); await drive({ out: 'seq', limit: 58000, run: async p => { const r = await p.eval(`import('/dress.js').then(m => m.dress(${JSON.stringify(o)}))`); console.log(o.name); for (const [k, v] of Object.entries(r)) console.log('  ', k.padEnd(10), JSON.stringify(v)); } }); process.exit(0);

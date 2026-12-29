@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2]); await drive({ out: 'seq', limit: +process.env.LIMIT || 115000, run: async p => (await p.eval(`import('/heal.js').then(m => m.heal(${JSON.stringify(o)}))`)).forEach(l => console.log(JSON.stringify(l))) }); process.exit(0);

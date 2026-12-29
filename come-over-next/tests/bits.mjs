@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; const o = JSON.parse(process.argv[2]); await drive({ out: 'seq', limit: +process.env.LIMIT || 75000, run: async p => console.log(JSON.stringify(await p.eval(`import('/bits.js').then(m => m.bits(${JSON.stringify(o)}))`))) }); process.exit(0);

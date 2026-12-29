@@ -1,0 +1,884 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Come over</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #14130f; color: #f6f3ea; font: 500 18px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden }
+  canvas { position: fixed; inset: 0; margin: auto; width: 100vw; height: 100vh; object-fit: contain }
+  #panel { position: fixed; left: 6vw; bottom: 8vh; max-width: 33em }
+  #panel h1 { font-size: clamp(44px, 7vw, 96px); line-height: 1; letter-spacing: -.035em; margin: 0 0 .3em; font-weight: 700 }
+  #panel p { margin: 0 0 1.1em; color: #d8d3c5 }
+  #panel .small { font-size: 14px; color: #a8a294 }
+  #panel .code { font: 700 clamp(34px, 5vw, 60px)/1.1 ui-monospace, Menlo, monospace; color: #f6f3ea; user-select: all; overflow-wrap: anywhere }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 1.1em }
+  button, select, input { font: inherit; font-weight: 700; padding: .7em 1.2em; border: 0; border-radius: 0; background: #f6f3ea; color: #14130f }
+  button { cursor: pointer } button.plain, select, input { background: #37342b; color: #f6f3ea } input { width: 9em; font-family: ui-monospace, Menlo, monospace }
+  :focus-visible { outline: 3px solid #ffb84d; outline-offset: 3px }
+  #hint { position: fixed; left: 4vw; right: 4vw; top: 5vh; text-align: center; font-size: clamp(24px, 6.4vw, 104px); line-height: 1.05; font-weight: 700; letter-spacing: -.02em; text-shadow: 0 2px 24px rgba(0,0,0,.75); pointer-events: none }
+  #note { position: fixed; left: 0; right: 0; bottom: 3vh; text-align: center; font-weight: 700; text-shadow: 0 1px 10px rgba(0,0,0,.9); pointer-events: none }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<div id="hint" role="status"></div>
+<div id="note"></div>
+<div id="panel">
+  <h1>Come over.</h1>
+  <p>A friend far away walks into your room. They are their real size, they stand on your floor, and you can walk around each other. You each need a laptop, some space and a light on.</p>
+  <div class="row"><label for="tall">Your height</label><select id="tall"></select></div>
+  <div class="row" id="ways"><button id="invite">Invite a friend</button><button id="join" class="plain">I have a code</button><button id="solo" class="plain">Try it alone</button></div>
+  <p class="small">Your friend sees only you, not your room. The call is encrypted and never recorded.</p>
+</div>
+<script type="module">
+// Each side is one ordinary webcam. The page learns your empty room, cuts you out of every picture, works out where you stand in metres, and stands your friend on your floor.
+const W = 1280, H = 720, F = .87 * W, SW = 640, SH = 360; // F: focal length of a typical laptop camera, in pixels
+const TALL = 1620; // the recording: the person in colour, below that their outline, below that their shadow
+const OW = 960, OH = 540, CODE = 40, OUT = OH * 2 + CODE; // a call: the person in colour, below that their outline, below that the picture's number as black and white squares
+const { sin, cos, min, max, abs, hypot, exp, round } = Math, clamp = (x, a, b) => min(b, max(a, x)), lerp = (a, b, t) => a + (b - a) * t, smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length, middle = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+
+// ---------- where someone stands ----------
+// A single camera cannot see distance, but a person of known height gives it away three times over: by how big they look, by how high their eyes are in the picture, and, when they show, by where their feet touch the floor.
+// Everything is in metres. The floor under the camera is the origin, z runs into the room, x to the right. The camera is h metres up and tilted up by a.
+const POINTS = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28], FEET = [[27, 29, 31], [28, 30, 32]], FACE = [2, 5, 7, 8], RISE = { 27: .13, 28: .13, 29: .085, 30: .085, 31: .038, 32: .038 }; // RISE: how far above the floor each foot point sits
+const LEAN = .157, EYES = .926; // the tracker leans people 9 degrees toward the camera; eyes sit at 92.6% of someone's height
+const ray = p => [(p.x - .5) * W / F, (p.y - .5) * H / F], shown = p => p.visibility > .5 && p.x > 0 && p.x < 1 && p.y > 0 && p.y < .985;
+const ahead = (v, c) => v * sin(c.a) + cos(c.a), fall = (v, c) => v * cos(c.a) - sin(c.a); // following a line of sight for one metre: how far it goes into the room, and how far it drops
+const reach = (v, up, c) => { const d = (c.h - up) / fall(v, c); return d > 0 && d < 15 ? d * ahead(v, c) : null; }; // how far away something is that sits `up` metres above the floor
+const tip = (world, a) => world.map(p => ({ x: p.x, y: p.y * cos(a) - p.z * sin(a), z: p.y * sin(a) + p.z * cos(a) }));
+function size(flat, real) { // how far away a life-size skeleton has to stand to line up with the picture
+  let w = 0, su = 0, sv = 0, q = 0, a = 0, b = 0, c = 0;
+  flat.forEach((p, i) => {
+    const k = p.visibility ** 2, r = real[i];
+    if (k < .2 || p.x < 0 || p.x > 1 || p.y < 0 || p.y > .985) return;
+    const [u, v] = ray(p), e = u * r.z - r.x, f = v * r.z - r.y;
+    w += k; su += k * u; sv += k * v; q += k * (u * u + v * v); a += k * e; b += k * f; c -= k * (u * e + v * f);
+  });
+  const z = (c + (su * a + sv * b) / w) / (q - (su * su + sv * sv) / w);
+  return w > 1.2 && z > .25 && z < 12 ? z : null;
+}
+class Glide { // follows a number that wobbles: rock steady while it stands still, quick once it really moves
+  constructor(noise) { Object.assign(this, { noise, x: null, v: 0, p: 1, pv: 0, q: 1, stir: 0 }); }
+  to(z, dt, noise = this.noise) {
+    if (this.x === null || dt > .6) { Object.assign(this, { x: z, v: 0, p: noise * noise, pv: 0, q: 1, stir: 1 }); return z; }
+    const push = lerp(.05, 6, smooth(this.stir - .5)) ** 1, a = push * push;
+    this.x += this.v * dt; this.p += dt * (2 * this.pv + dt * this.q) + a * dt ** 4 / 4; this.pv += dt * this.q + a * dt ** 3 / 2; this.q += a * dt * dt;
+    const s = this.p + noise * noise, off = z - this.x, k = this.p / s, kv = this.pv / s;
+    this.stir = lerp(this.stir, min(3, abs(off) / noise), min(1, dt * 6)); this.x += k * off; this.v += kv * off; this.q -= kv * this.pv; this.pv *= 1 - k; this.p *= 1 - k;
+    if (this.stir < .6) this.v *= exp(-dt * 4);
+    return this.x;
+  }
+}
+class Body {
+  constructor(tall) { Object.assign(this, { tall, cam: { h: .95, a: .06 }, goal: null, grip: tall / 1.7, bins: new Map(), scan: null, x: 0, z: 2, feet: [[0, 2], [0, 2]], cut: true, seen: -1e9, tried: 0, sure: false, far: new Glide(.08), way: new Glide(.006) }); }
+  scanned({ floor, tilt, sure }) { this.scan = { a: tilt, da: sure ? .02 : .05, h: floor ? floor.h : .95, dh: floor ? .13 * floor.h : .25 }; this.fit(); this.cam = { ...this.goal }; }
+  learn(m, t) { // remember what this person looks like from a few different distances
+    if (m.standing === false || m.z < 1.1) return;
+    const k = round(Math.log(m.size) * 10), b = this.bins.get(k) || this.bins.set(k, []).get(k);
+    b.push(m); if (b.length > 9) b.splice(Math.random() * 9 | 0, 1);
+    if (t - this.tried > 700) { this.tried = t; this.fit(); }
+  }
+  fit() { // the camera height and tilt, and this person's build, that explain everything seen so far
+    const s = this.scan || { a: .06, h: .95, da: .1, dh: .25 }, g0 = this.tall / 1.7, E = EYES * this.tall, rows = [];
+    for (const b of this.bins.values()) if (b.length > 3) { const mid = f => middle(b.map(f)), feet = b.filter(m => m.feet); rows.push({ size: mid(m => m.size), hip: mid(m => m.hip), eye: mid(m => m.eye), n: min(1, b.length / 6), foot: feet.length > 3 && { v: middle(feet.map(m => m.feet.v)), up: middle(feet.map(m => m.feet.up)), off: middle(feet.map(m => m.feet.off)) } }); }
+    let best = null; const test = a => {
+      const c = { a }, eq = [[1, 0, s.h, 1 / s.dh], [0, 1, g0, 1 / (.07 * g0)]]; // each row says: p * height + q * build = r, and how sure that is
+      for (const r of rows) { const z = r.size * ahead(r.hip, c); eq.push([1, -z * fall(r.eye, c) / ahead(r.eye, c), E, r.n / .035]); if (r.foot) { const k = ahead(r.foot.v, c) / fall(r.foot.v, c); if (k > 0 && k < 12) eq.push([k, -z, r.foot.up * k + r.foot.off, r.n / (.04 + .02 * z)]); } }
+      let h = s.h, g = g0, cost = 0;
+      for (let pass = 0; pass < 3; pass++) { let A = 0, B = 0, C = 0, P = 0, Q = 0; cost = 0; for (const [p, q, r, k] of eq) { const e = (p * h + q * g - r) * k, soft = pass ? 1 / max(1, abs(e) / 2) : 1, w = k * k * soft; A += w * p * p; B += w * p * q; C += w * q * q; P += w * p * r; Q += w * q * r; cost += min(e * e, 4 * abs(e) + 1); } const D = A * C - B * B; h = (P * C - Q * B) / D; g = (A * Q - B * P) / D; }
+      cost += ((a - s.a) / s.da) ** 2; if (h > .2 && h < 2.2 && (!best || cost < best.cost)) best = { cost, a, h, g };
+    };
+    for (let i = -20; i <= 20; i++) test(s.a + i * s.da / 5); for (let d = s.da / 10; d > .0005; d /= 2) { const { a } = best; test(a - d); test(a + d); }
+    this.goal = best && { a: best.a, h: best.h, g: best.g }; this.sure = !!this.scan || rows.length > 2;
+  }
+  see(flat, world, t) {
+    const c = this.cam, dt = clamp((t - this.seen) / 1000, .001, 9); this.seen = t;
+    if (this.goal) { const k = min(1, dt * 1.5); c.a = lerp(c.a, this.goal.a, k); c.h = lerp(c.h, this.goal.h, k); this.grip = lerp(this.grip, this.goal.g, k); }
+    const mid = (i, j, k) => (ray(flat[i])[k] + ray(flat[j])[k]) / 2, hip = [mid(23, 24, 0), mid(23, 24, 1)], up = tip(world, c.a - LEAN), big = size(flat, tip(world, -LEAN)), eye = mean(FACE.map(i => ray(flat[i])[1]));
+    this.cut = max(...FEET.flat().map(i => flat[i].y)) > .985; this.head = eye - .11 * this.tall / this.z > -H / 2 / F; this.face = eye - .03 * this.tall / this.z > -H / 2 / F; // are the feet cut off, is the head all there, and at least the face
+    this.points = POINTS.map(i => [round(flat[i].x * W), round(flat[i].y * H), round(world[i].z * 100)]);
+    if (!big) return;
+    // standing up, or sitting, or impossible to tell
+    const tall = (i, j) => { const y = up[j].y - up[i].y, l = hypot(up[j].x - up[i].x, y, up[j].z - up[i].z); return y / l; }, back = tall(11, 23) + tall(12, 24), knees = [[23, 25], [24, 26]].filter(([, k]) => shown(flat[k])).map(([h, k]) => tall(h, k)), standing = back < 1.75 || knees.some(k => k < .8) ? false : knees.length ? true : null;
+    const z1 = big * this.grip * ahead(hip[1], c), votes = [[z1, .05 * z1]], ground = FEET.map(f => { const on = f.filter(i => shown(flat[i])); if (on.length < 3 || max(...on.map(i => flat[i].y)) > .955) return null; const z = mean(on.map(i => reach(ray(flat[i])[1], RISE[i], c) ?? NaN)); return z > .3 && z < 9 ? { z, u: mean(on.map(i => ray(flat[i])[0])), v: mean(on.map(i => ray(flat[i])[1])), up: mean(on.map(i => RISE[i])), off: mean(on.map(i => up[i].z)) * this.grip } : null; });
+    const z2 = flat[0].y > .01 && standing !== false && abs(c.h - EYES * this.tall) > .25 ? reach(eye, EYES * this.tall, c) : null; if (z2 && abs(z2 / z1 - 1) < .2) votes.push([z2, .028 * z2 / abs(c.h - EYES * this.tall)]);
+    const down = ground.filter(Boolean).sort((a, b) => a.z - a.off - (b.z - b.off)); if (down.length) { const z3 = down[0].z - down[0].off + (down[1] ? min(.06, (down[1].z - down[1].off - down[0].z + down[0].off) / 2) : 0); if (abs(z3 / z1 - 1) < .3) { const doubt = hypot(.04, .012 * z3 * z3 / c.h); votes.push([z3, down[1] ? doubt : 1.6 * doubt]); } }
+    let sum = 0, w = 0; for (const [z, s] of votes) { sum += z / s / s; w += 1 / s / s; }
+    this.z = this.far.to(sum / w, dt, 1 / Math.sqrt(w)); this.x = this.way.to(hip[0] / ahead(hip[1], c), dt) * this.z; this.standing = standing; this.votes = votes;
+    this.feet = ground.map((f, i) => f ? [f.u / ahead(f.v, c) * f.z, clamp(f.z, this.z - .5, this.z + .5)] : [ray(flat[FEET[i][0]])[0] * this.z, this.z]);
+    const both = ground[0] && ground[1]; this.learn({ size: big, hip: hip[1], eye, z: z1, standing, feet: both && { v: (ground[0].v + ground[1].v) / 2, up: (ground[0].up + ground[1].up) / 2, off: (ground[0].off + ground[1].off) / 2 / this.grip * (this.tall / 1.7) } }, t);
+  }
+}
+class Trail { // the tracker's last two answers, a and then b. Together they tell where the body was between them, and where it probably is shortly after
+  add(mask, points, t, spot) { this.a = this.b; this.b = { mask, points, t, spot }; }
+  at(t) { // the outline at that moment; ways: how far each joint has moved since the answer it is taken from, late: how long ago that was
+    const { a, b } = this, near = a && t - a.t < b.t - t ? a : b, gap = b.t - a?.t, after = t > b.t, step = after ? min(t - b.t, 150) : t - near.t;
+    if (abs(t - near.t) < 5) return { ...near, late: 0 };
+    const moving = gap < (after ? 400 : 1000), ways = b.points.map((p, i) => [0, 1].map(k => moving ? clamp((p[k] - a.points[i][k]) * step / gap, -90, 90) : 0));
+    return { mask: near.mask, points: near.points.map(([x, y, z], i) => [round(x + ways[i][0]), round(y + ways[i][1]), z]), ways, late: after ? t - b.t : abs(step) / 2, spot: moving && !after ? b.spot.map((v, i) => lerp(a.spot[i], v, (t - a.t) / gap)) : near.spot }; // between two answers the guess is only about half as far off
+  }
+}
+
+// ---------- helpers with their own threads, so the picture never waits for them ----------
+const thread = job => new Worker(URL.createObjectURL(new Blob([`(${job})()`], { type: 'text/javascript' })));
+const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task', LIGHTER = MODEL.replaceAll('_full', '_lite');
+function watcher() { // finds the person in a picture: 33 points on the body and a rough outline
+  const CELLS = 576; // the room is also watched as 32 x 18 cells, to know its light, which parts have been seen empty, and whether the laptop was moved
+  let make, tracker, small, tiny, light, n = 0, seen = new Uint8Array(CELLS), room = new Float32Array(CELLS * 3), before = null, still = 0;
+  const { max, min, abs, hypot } = Math, AW = 320, AH = 180, CW = 64, CH = 36; let fine, base = new Float32Array(AW * AH), rough = new Float32Array(CW * CH), times = new Uint8Array(CELLS), usual = new Float32Array(CELLS), empty = [], view, mean, drift = [0, 0], u, v;
+  let since = new Float64Array(CELLS), held = new Float32Array(CELLS), who = new Float32Array(CELLS), near = 0; const clear = () => { const at = performance.now(); seen.fill(0); times.fill(0); since.fill(at); near = at; drift = [0, 0]; };
+  onmessage = async ({ data: m }) => {
+    try {
+      if (m.tools) {
+        const { FilesetResolver, PoseLandmarker } = await import(m.tools + '/vision_bundle.mjs'), files = await FilesetResolver.forVisionTasks(m.tools + '/wasm');
+        small = new OffscreenCanvas(m.w, m.h).getContext('2d'); small.fillRect(0, 0, m.w, m.h);
+        tiny = new OffscreenCanvas(32, 18).getContext('2d', { willReadFrequently: true }); fine = new OffscreenCanvas(AW, AH).getContext('2d', { willReadFrequently: true });
+        make = async model => {
+          const next = await PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: model, delegate: 'GPU' }, runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: true });
+          next.detectForVideo(small.canvas, 1).segmentationMasks?.forEach(k => k.close()); // the first one is slow, so get it over with
+          tracker?.close(); tracker = next;
+        };
+      }
+      if (m.model) { await make(m.model); return m.tools && postMessage({ ready: true }); }
+      if (m.forget) return clear();
+      const { width: w, height: h } = small.canvas, [x, y, cw, ch] = m.crop, pw = m.pic.displayWidth || m.pic.width, ph = m.pic.displayHeight || m.pic.height;
+      const place = () => small.drawImage(m.pic, (x + drift[0] / AW * cw) * pw, (y + drift[1] / AH * ch) * ph, cw * pw, ch * ph, 0, 0, w, h);
+      place(); const slid = hold(); if (slid > .08) place(); m.pic.close();
+      const r = tracker.detectForVideo(small.canvas, m.t), found = r.landmarks.length > 0, k = r.segmentationMasks?.[0];
+      let mask = null, news = {};
+      if (found && k) { const a = k.getAsFloat32Array(); mask = new Uint8Array(a.length); for (let i = 0; i < a.length; i++) mask[i] = a[i] * 255; }
+      r.segmentationMasks?.forEach(k => k.close());
+      empty = []; for (let i = 0; i < CELLS; i++) { const x = i % 32 * 20, y = (i / 32 | 0) * 20; if (!mask || [[10, 10], [2, 2], [18, 2], [2, 18], [18, 18]].every(([a, b]) => mask[(y + b) * w + x + a] < 40)) empty.push(i); } // cells the person does not touch
+      if (n++ % 5 === 0) news = watch();
+      if (news.moved) clear();
+      postMessage({ flat: r.landmarks[0], world: r.worldLandmarks[0], mask, light, ...news, drift: [drift[0] / AW, drift[1] / AH], still: performance.now() - still, known: seen.reduce((s, v) => s + (v > 5), 0) / CELLS }, mask ? [mask.buffer] : []);
+    } catch (e) { postMessage({ error: e.message }); }
+  };
+  function hold() { // A laptop wobbles when somebody walks past it. The parts of the room that nobody covers tell how far this picture is off, so it can be put back in place.
+    fine.drawImage(small.canvas, 0, 0, AW, AH); const d = fine.getImageData(0, 0, AW, AH).data, now = view = new Float32Array(AW * AH), coarse = new Float32Array(CW * CH); u = v = 0; mean = new Float32Array(CELLS);
+    for (let y = 0, i = 0; y < AH; y++) for (let x = 0; x < AW; x++, i++) { now[i] = (d[i * 4] + 2 * d[i * 4 + 1] + d[i * 4 + 2]) / 4; coarse[(y / 5 | 0) * CW + (x / 5 | 0)] += now[i] / 25; mean[(y / 10 | 0) * 32 + (x / 10 | 0)] += now[i] / 100; }
+    const seen = empty.filter(i => times[i] > 4), light = c => (mean[c] + 4) / (usual[c] + 4), gain = seen.map(light).sort((a, b) => a - b)[seen.length >> 1];
+    const same = seen.filter(c => abs(mean[c] - usual[c] * gain) < 14); // where it suddenly looks different, there may be somebody the tracker missed
+    if (same.length > 60) {
+      let good = 0, bad = 0;
+      const step = (pic, ref, w, h, cell, skip) => {
+        for (let turn = 0; turn < 3; turn++) {
+          let xx = 20, xy = 0, yy = 20, ex = 0, ey = 0; good = bad = 0; const su = u * w / AW, sv = v * w / AW;
+          for (const c of same) {
+            const x0 = c % 32 * cell, y0 = (c / 32 | 0) * cell, lit = skip > 1 ? light(c) : gain; let a = 0, b = 0, d = 0, p = 0, q = 0, all = 0, odd = 0;
+            for (let y = max(3, y0); y < min(h - 4, y0 + cell); y++) for (let x = max(3, x0) + (skip - 1) * (y & 1); x < min(w - 4, x0 + cell); x += skip) {
+              const i = y * w + x, gx = (ref[i + 1] - ref[i - 1]) / 2, gy = (ref[i + w] - ref[i - w]) / 2; if (gx * gx + gy * gy < 6) continue;
+              const px = min(w - 2, max(0, x + su)), py = min(h - 2, max(0, y + sv)), qx = px | 0, qy = py | 0, fx = px - qx, fy = py - qy, j = qy * w + qx;
+              const e = ((pic[j] * (1 - fx) + pic[j + 1] * fx) * (1 - fy) + (pic[j + w] * (1 - fx) + pic[j + w + 1] * fx) * fy) / lit - ref[i], k = 1 / (1 + e * e / 150); all++; if (abs(e) > 14) odd++;
+              a += k * gx * gx; b += k * gx * gy; d += k * gy * gy; p += k * gx * e; q += k * gy * e;
+            }
+            if (skip > 1 && odd > all / 2) { bad++; continue; } if (all > 2) good++; xx += a; xy += b; yy += d; ex += p; ey += q;
+          }
+          const det = xx * yy - xy * xy, du = (yy * ex - xy * ey) / det * AW / w, dv = (xx * ey - xy * ex) / det * AW / w; u -= du; v -= dv; if (hypot(du, dv) < .04) break;
+        }
+      };
+      step(coarse, rough, CW, CH, 2, 1); step(now, base, AW, AH, 10, 2);
+      if (good < 12 || good < bad || !(hypot(u, v) < 12) || hypot(u, v) < .06) u = v = 0;
+      drift[0] += u; drift[1] += v;
+    }
+    if (u || v) for (let c = 0; c < CELLS; c++) { const x0 = c % 32 * 10, y0 = (c / 32 | 0) * 10, x1 = min(AW - 1, x0 + 10), y1 = min(AH - 1, y0 + 10); let s = 0; for (let k = 0; k < 10; k++) s += u * (now[(y0 + k) * AW + x1] - now[(y0 + k) * AW + x0]) + v * (now[y1 * AW + x0 + k] - now[y0 * AW + x0 + k]); mean[c] += s / 100; } // the averages as they would be without the wobble
+    for (const i of empty) if (times[i] < 30 && (!times[i] || hypot(u, v) < .3)) { times[i]++; usual[i] += (mean[i] - usual[i]) / times[i]; const x0 = i % 32 * 10, y0 = (i / 32 | 0) * 10; for (let y = y0; y < y0 + 10; y++) for (let x = x0; x < x0 + 10; x++) base[y * AW + x] += (now[y * AW + x] - base[y * AW + x]) / times[i]; for (let y = y0 / 5; y < y0 / 5 + 2; y++) for (let x = x0 / 5; x < x0 / 5 + 2; x++) rough[y * CW + x] += (coarse[y * CW + x] - rough[y * CW + x]) / times[i]; }
+    return hypot(u, v);
+  }
+  function fits(c) { // do the lines in this part of the picture run the way they did in the empty room? 1: exactly, 0: not at all, null: there are none
+    const x0 = c % 32 * 10, y0 = (c / 32 | 0) * 10; let s = 0, a = 0, b = 1;
+    for (let y = max(4, y0); y < min(AH - 5, y0 + 10); y++) for (let x = max(4, x0) + (y & 1); x < min(AW - 5, x0 + 10); x += 2) {
+      const i = y * AW + x, j = min(AH - 2, max(1, Math.round(y + v))) * AW + min(AW - 2, max(1, Math.round(x + u))), gx = base[i + 1] - base[i - 1], gy = base[i + AW] - base[i - AW], hx = view[j + 1] - view[j - 1], hy = view[j + AW] - view[j - AW];
+      s += gx * hx + gy * hy; a += gx * gx + gy * gy; b += hx * hx + hy * hy;
+    }
+    return a < 2000 ? null : s / Math.sqrt(a * b);
+  }
+  function watch() { // every fifth picture
+    tiny.drawImage(small.canvas, 0, 0, 32, 18);
+    const d = tiny.getImageData(0, 0, 32, 18).data, free = empty, c = [1, 1, 1], at = performance.now();
+    // has anything moved lately? Someone too close for the tracker still gives themselves away by swaying
+    let now = 1, then = 1, changed = 0;
+    if (before) for (let i = 0; i < CELLS; i++) { now += mean[i]; then += before[i]; }
+    if (before) for (let i = 33; i < CELLS - 33; i++) if (i % 32 % 31 && abs(mean[i] - before[i] * now / then) > 7) changed++; // not at the border, where a wobble shows new things
+    if (!before || changed > 6) { before = mean; still = performance.now(); }
+    for (const i of free) for (let j = 0; j < 3; j++) c[j] += d[i * 4 + j] / 255;
+    light = c.map((v, j) => light ? light[j] + (v / (free.length + 3) - light[j]) * .15 : v / (free.length + 3));
+    // which parts look different for good? A pushed chair and a new lamp are learned again after four seconds, once whoever stands there has moved, because it could be their shadow. When nearly every line is somewhere else, the laptop itself was moved
+    let a = 1e-6, b = 1e-6, lines = 0, gone = 0; const open = new Uint8Array(CELLS), anew = [], body = []; let me = -99;
+    for (const i of free) { open[i] = 1; if (seen[i] > 5) for (let j = 0; j < 3; j++) { a += d[i * 4 + j] * room[i * 3 + j]; b += room[i * 3 + j] ** 2; } }
+    for (let i = 0; i < CELLS; i++) if (!open[i]) body.push(i); if (body.length) me = body.reduce((s, i) => s + i % 32, 0) / body.length;
+    for (let i = 0; i < CELLS; i++) {
+      const fit = open[i] && times[i] > 4 ? fits(i) : null, off = fit !== null && fit < .5, tinted = open[i] && seen[i] > 5 && [0, 1, 2].some(j => abs(d[i * 4 + j] - room[i * 3 + j] * a / b) > 28);
+      if (!off && !tinted || abs(mean[i] - held[i]) > 7) { since[i] = at; held[i] = mean[i]; who[i] = me; } // it looks right, or something is moving there
+      if (fit !== null) { lines++; if (off && at - since[i] > 2500) gone++; }
+      if (at - since[i] > 4000 && (!body.length || abs(me - who[i]) > 4) && body.every(b => abs(b % 32 - i % 32) > 2 || abs((b >> 5) - (i >> 5)) > 2)) { anew.push(i); seen[i] = times[i] = 0; since[i] = at; }
+      if (open[i] && (!tinted || !seen[i])) { const k = seen[i] ? .1 : 1; for (let j = 0; j < 3; j++) room[i * 3 + j] += (d[i * 4 + j] - room[i * 3 + j]) * k; if (seen[i] < 200) seen[i]++; }
+    }
+    if (hypot(...drift) < 5) near = at;
+    return { anew, moved: at - near > 2500 || lines > 12 && gone > .75 * lines };
+  }
+}
+function counter() { // reads the number off a picture that came in
+  const g = new OffscreenCanvas(60, 4).getContext('2d', { willReadFrequently: true });
+  onmessage = ({ data: { pic, part } }) => {
+    const w = pic.displayWidth, h = pic.displayHeight; g.drawImage(pic, 0, h * (1 - part), w, h * part, 0, 0, 60, 4);
+    const d = g.getImageData(0, 0, 60, 4).data; let n = 0, ones = 0, check = 0;
+    for (let i = 0; i < 15; i++) { const bit = d[(120 + i * 4 + 2) * 4] > 127 ? 1 : 0; if (i < 12) { n |= bit << i; ones += bit; } else check |= bit << (i - 12); }
+    postMessage({ n: (ones & 7) === check ? n : -1, pic }, [pic]);
+  };
+}
+const DEPTHS = { ort: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/', net: 'https://huggingface.co/Rishabh12j/depth-anything-v2-metric-indoor-small-ONNX/resolve/main/onnx/model_quantized.onnx' };
+function surveyor() { // looks at the empty room once: how far away everything is, where the floor is, how high the camera sits and how it is tilted
+  const { cos, sin, min, max, abs, hypot, exp, atan2 } = Math; let ort, net;
+  onmessage = async ({ data: m }) => {
+    try {
+      if (m.net) {
+        ort = await import(m.ort + 'ort.wasm.min.mjs'); ort.env.wasm.wasmPaths = m.ort; ort.env.wasm.numThreads = 1; ort.env.logLevel = 'error';
+        const r = await fetch(m.net), all = +r.headers.get('content-length') || 27e6, parts = []; let got = 0;
+        for (const read = r.body.getReader(); ;) { const { done, value } = await read.read(); if (done) break; parts.push(value); got += value.length; postMessage({ got: min(1, got / all) }); }
+        net = await ort.InferenceSession.create(await new Blob(parts).arrayBuffer(), { executionProviders: ['wasm'] });
+        return postMessage({ ready: true });
+      }
+      const [w, h] = m.size, n = w * h, paper = (w, h) => { const g = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true }); g.drawImage(m.pic, 0, 0, w, h); return g; }, g = paper(w, h), line = uprights(paper(m.pic.width, m.pic.height), m.kx); m.pic.close();
+      const d = g.getImageData(0, 0, w, h).data, x = new Float32Array(3 * n); for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) x[k * n + i] = (d[i * 4 + k] / 255 - [.485, .456, .406][k]) / [.229, .224, .225][k];
+      const t = performance.now(), out = await net.run({ [net.inputNames[0]]: new ort.Tensor('float32', x, [1, 3, h, w]) }), deep = Float32Array.from(out[net.outputNames[0]].data), ms = performance.now() - t;
+      postMessage({ ...survey(deep, w, h, m.kx, m.ky, line), ms, w, h, id: m.id });
+    } catch (e) { postMessage({ error: e.message }); }
+  };
+  function uprights(g, kx) { // Door frames, windows and shelves stand upright. The way they lean apart in the picture gives away the camera's tilt, far better than the distances do.
+    const { width: w, height: h } = g.canvas, d = g.getImageData(0, 0, w, h).data, b = new Float32Array(w * h), found = [], f = w / kx, near = [1, 4, 6, 4, 1];
+    for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) { let s = 0; for (let j = -2; j <= 2; j++) { const k = ((y + j) * w + x) * 4 + 1; s += (d[k - 4] + 2 * d[k] + d[k + 4]) * near[j + 2]; } b[y * w + x] = s / 64; }
+    const slope = k => b[k + 1] - b[k - 1];
+    for (let y = 12; y < h - 12; y += 2) for (let x = 6; x < w - 6; x++) {
+      const i = y * w + x, s = Math.sign(slope(i)), g = s * slope(i); if (g < 6 || g < s * slope(i + 1) || g < s * slope(i - 1)) continue; // the middle of an edge
+      const at = (row, x0) => { let top = .5 * g, best = null; for (let e = -2; e <= 2; e++) { const k = row * w + x0 + e, v = s * slope(k); if (v > top) { const l = s * slope(k - 1), r = s * slope(k + 1), bend = l - 2 * v + r; top = v; best = x0 + e + (bend ? max(-1, min(1, (l - r) / 2 / bend)) : 0); } } return best; };
+      let up = at(y, x), down = up; for (let n = 1; n <= 10 && up !== null && down !== null; n++) { up = at(y - n, max(4, min(w - 5, Math.round(up)))); down = at(y + n, max(4, min(w - 5, Math.round(down)))); } // follow it 10 pixels up and down
+      if (up !== null && down !== null && abs(down - up) < 7) found.push([(x - w / 2) / f, (y - h / 2) / f, (down - up) / 20, min(40, g)]);
+    }
+    const score = (a, r) => { let s = 0; for (const [u, v, m, k] of found) { const e = (r + u * sin(a)) / (cos(a) + v * sin(a)) - m; s += k * exp(-e * e / .00025); } return s * (1 - .3 * a * a - 3 * r * r); };
+    let best = { s: -1, a: 0, r: 0 }; const test = (a, r) => { const s = score(a, r); if (s > best.s) best = { s, a, r }; };
+    for (let a = -.35; a < .45; a += .01) for (let r = -.06; r < .065; r += .01) test(a, r); for (let e = .005; e > .001; e /= 2) for (let n = 0; n < 3; n++) { const { a, r } = best; test(a + e, r); test(a - e, r); test(a, r + e); test(a, r - e); }
+    return { a: best.a, sure: found.length > 300 && best.s > .15 * found.reduce((s, v) => s + v[3], 0) };
+  }
+  function survey(deep, w, h, kx, ky, line) { // kx, ky: picture width and height divided by the focal length
+    const n = w * h, X = new Float32Array(n), Y = new Float32Array(n); for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const k = j * w + i; X[k] = ((i + .5) / w - .5) * kx * deep[k]; Y[k] = ((j + .5) / h - .5) * ky * deep[k]; }
+    // Which way is up? Walls stand upright and floors lie flat, so nearly every surface says something about the tilt.
+    const S = 4, N = []; for (let j = S; j < h - S; j += 3) for (let i = S; i < w - S; i += 3) { const k = j * w + i, a = k + S, b = k - S, c = k + S * w, e = k - S * w, z = deep[k]; if (abs(deep[a] + deep[b] - 2 * z) > .03 * z || abs(deep[c] + deep[e] - 2 * z) > .03 * z) continue; const ux = X[a] - X[b], uy = Y[a] - Y[b], uz = deep[a] - deep[b], vx = X[c] - X[e], vy = Y[c] - Y[e], vz = deep[c] - deep[e]; let p = uy * vz - uz * vy, q = uz * vx - ux * vz, r = ux * vy - uy * vx; const l = hypot(p, q, r); if (l > 0) N.push(p / l, q / l, r / l); }
+    let tilt = 0, best = -1; for (let a = -.5; a <= .5; a += .005) { let s = 0; const c = cos(a), e = sin(a); for (let i = 0; i < N.length; i += 3) { const v = N[i + 1] * c - N[i + 2] * e; s += exp(-v * v / .003) + 1.5 * exp(-(1 - abs(v)) / .003); } s *= 1 - abs(a) * .3; if (s > best) { best = s; tilt = a; } }
+    if (line.sure) tilt = line.a;
+    // The floor: the lowest big flat surface at about that tilt.
+    const pick = []; for (let j = h * .35 | 0; j < h; j += 2) for (let i = 0; i < w; i += 2) pick.push(j * w + i); let floor = null, top = 0, seed = 7; const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+    const drop = (k, a, r) => X[k] * r + Y[k] * cos(a) - deep[k] * sin(a), score = (a, r, H) => { let s = 0; for (let i = 0; i < pick.length; i += 7) { const k = pick[i], e = drop(k, a, r) - H, tol = .015 + .012 * deep[k]; s += abs(e) < tol ? 1 : e > tol * 2 ? -.6 : 0; } return s; };
+    for (let i = 0; i < 700; i++) { const a = tilt + (rnd() - .5) * .16, r = (rnd() - .5) * .08, H = drop(pick[rnd() * pick.length | 0], a, r); if (H < .45 || H > 2) continue; const s = score(a, r, H); if (s > top) { top = s; floor = { a, r, h: H }; } }
+    const share = top * 7 / pick.length; if (floor && share > .06) for (let pass = 0; pass < 4; pass++) { // fit it properly to everything that lies on it: Y cos a - Z sin a + X r = h
+      const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], V = [0, 0, 0]; let c = 0; for (const k of pick) { if (abs(drop(k, floor.a, floor.r) - floor.h) > .02 + .015 * deep[k]) continue; const q = [X[k], deep[k], 1], y = Y[k], wt = 1 / (.2 + deep[k]); for (let i = 0; i < 3; i++) { V[i] += wt * q[i] * y; for (let j = 0; j < 3; j++) M[i][j] += wt * q[i] * q[j]; } c++; }
+      const det = m => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]), D = det(M), sol = [0, 1, 2].map(i => det(M.map((row, r) => row.map((v, j) => j === i ? V[r] : v))) / D); // Y = p X + q Z + s
+      const a = Math.atan(sol[1]); floor = { a, r: -sol[0] * cos(a), h: sol[2] * cos(a), share: c / pick.length }; } else floor = null;
+    if (floor?.share < .125) floor = null; // too little of it to be sure it is the floor and not a tabletop
+    const a = floor ? floor.a : tilt, r = floor ? floor.r : 0, high = floor ? floor.h : null;
+    // How far the back wall is, in 64 strips from left to right, and what stands in front of it.
+    const far = new Float32Array(n), up = new Float32Array(n), wall = []; for (let k = 0; k < n; k++) { far[k] = Y[k] * sin(a) + deep[k] * cos(a); up[k] = (high ?? 1) - drop(k, a, r); }
+    for (let s = 0; s < 64; s++) { const v = []; for (let i = s * w / 64 | 0; i < (s + 1) * w / 64; i += 2) for (let j = 0; j < h; j += 3) { const k = j * w + i; if (up[k] > .9 && up[k] < 2.3) v.push(far[k]); } v.sort((p, q) => p - q); wall.push(v.length > 5 ? v[v.length * .85 | 0] : 1e3); }
+    const block = new Float32Array(n); for (let k = 0; k < n; k++) { const s = min(63, (k % w) * 64 / w | 0); block[k] = (floor && up[k] < .09) || far[k] > wall[s] - .3 || up[k] > 2.2 ? 1e3 : far[k]; }
+    const true3 = floor && (floor.h + 3 * sin(floor.a)) * cos(line.a) / cos(floor.a) - 3 * sin(line.a); // the measured floor is often a bit crooked, so its height is taken 3 metres away, where people stand
+    return { deep, block, wall, floor: floor && { h: line.sure ? true3 : floor.h }, tilt: line.sure ? line.a : a, sure: line.sure, ground: up.map(v => floor && abs(v) < .09 ? 1 : 0) };
+  }
+}
+
+// ---------- the picture ----------
+const HEAD = '#version 300 es\nprecision highp float;\n';
+const px = `const vec2 px = 1. / vec2(${W}, ${H});\n`;
+const WHOLE = HEAD + 'uniform float flip; out vec2 uv; void main() { uv = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = vec4(uv.x * 2. - 1., (1. - 2. * uv.y) * flip, 0, 1); }';
+const EYE = `const vec2 K = vec2(${F / W}, ${F / H}); vec3 eye(vec3 p, vec3 c) { float d = c.x - p.y; return vec3(p.x, d * c.y + p.z * c.z, p.z * c.y - d * c.z); }\n`; // from a place in the room to a place in the picture; c: camera height, then the cosine and sine of its tilt
+const SWAY = `uniform vec4 joint[15]; vec2 sway() { vec2 p = uv * vec2(${W}, ${H}), way = vec2(0); float n = 1e-4; for (int i = 0; i < 15; i++) { vec2 d = p - joint[i].xy; float k = exp(-dot(d, d) / 9000.); way += k * joint[i].zw; n += k; } return way / n; }`; // how far the body has moved here since the tracker saw it
+const LAMP = 'uniform sampler2D gain; vec3 lamp(vec3 c, vec3 b, vec3 near) { vec3 q = b * (texture(gain, vec2(.5)).rgb - near); return near + (texture(gain, vec2(.5)).rgb - near) * clamp(dot(c - b * near, q) / max(dot(q, q), 1e-6), 0., 1.); }\n'; // how bright the light is on this spot: like the area around it, like the room as a whole, or in between, whatever fits. Right next to a shadow the two are far apart
+const LOOKS = {
+  fit: 'uniform sampler2D pic; uniform vec4 crop; void main() { o = vec4(texture(pic, 1. - abs(1. - abs(crop.xy + uv * crop.zw))).rgb, 1); }',
+
+  // When the tracker cannot keep up with the camera, its last outline is moved along with the joints until the next one arrives.
+  bring: `${SWAY} uniform sampler2D pic; void main() { o = vec4(texture(pic, uv - sway() * px).r); }`,
+
+  // Where the tracker sees a person, grown by about 32 pixels, or more when it is late: nothing outside of this can be part of them.
+  wide1: `uniform sampler2D mask; uniform float grow; void main() { float m = 0.; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) m = max(m, texture(mask, uv + vec2(x, y) * grow * px).r); o = vec4(m); }`,
+  wide2: `uniform sampler2D mask; uniform float grow; void main() { float m = 0., s = 0.; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { float v = texture(mask, uv + vec2(x, y) * grow * px).r; m = max(m, v); s += v; } o = vec4(m, s / 25., 0, 1); }`,
+
+  // The skeleton as thick lines. Red: surely body. Green: how far in front of or behind the hips that part is.
+  bones: `uniform vec4 seg[16]; uniform vec3 fat[16]; void main() { vec2 p = uv * vec2(${W}, ${H}); float core = 0., z = 0., w = 1e-6; for (int i = 0; i < 16; i++) { if (fat[i].x <= 0.) continue; vec2 a = seg[i].xy, d = seg[i].zw - a; float t = clamp(dot(p - a, d) / max(dot(d, d), 1.), 0., 1.), q = length(p - a - d * t) / fat[i].x, e = mix(fat[i].y, fat[i].z, t); core = max(core, smoothstep(1., .6, q)); float k = exp(-5. * max(0., q - .7) - 7. * e); z += k * e; w += k; } o = vec4(core, z / w, 0, 1); }`,
+
+  // The room is never exactly as bright as when it was learned: the camera adjusts itself. This is by how much, area by area.
+  haze: `uniform sampler2D now, plate, wide, gain; void main() { vec3 g = texture(gain, vec2(.5)).rgb, cb = vec3(0), bb = vec3(0); float n = 0.; for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { vec2 q = uv + (vec2(x, y) - 1.5) * 4. * px; vec4 b = texture(plate, q); vec3 c = texture(now, q).rgb, e = abs(c - b.rgb * g); float d = max(e.r, max(e.g, e.b)), w = b.a * step(texture(wide, q).r, .02) * exp(-d * d / .0018); cb += w * (c + .01) * (b.rgb + .01); bb += w * (b.rgb + .01) * (b.rgb + .01); n += w; } o = n < .1 ? vec4(0) : vec4(cb / bb, 1) * n / 16.; }`,
+  gain: 'uniform sampler2D all, old; void main() { vec4 a = textureLod(all, vec2(.5), 9.), g = texture(old, vec2(.5)); o = vec4(a.a > .01 ? mix(g.rgb, clamp(a.rgb / a.a, .4, 2.5), .5) : g.rgb, 1); }',
+  smear: 'uniform sampler2D pic; uniform vec2 way; uniform float wide; void main() { vec4 s = vec4(0); for (int i = -10; i <= 10; i++) s += texture(pic, uv + way * float(i)) * exp(-float(i * i) / (2. * wide * wide)); o = s; }',
+  blur: 'uniform sampler2D pic; uniform vec2 way; uniform float wide; void main() { vec4 s = vec4(0); float n = 0.; for (int i = -10; i <= 10; i++) { float k = exp(-float(i * i) / (2. * wide * wide)); s += k * texture(pic, uv + way * float(i)); n += k; } o = s / n; }',
+  even: 'uniform sampler2D pic, gain; void main() { vec4 a = texture(pic, uv); o = vec4((a.rgb + texture(gain, vec2(.5)).rgb * .4) / (a.a + .4), 1); }',
+
+  // The empty room, learned a little more with every picture wherever nobody stands. Shadows are left out while somebody is there, and a spot that turns out brighter than it was learned is put right quickly. Alpha: how well it is known.
+  learn: `${LAMP} uniform sampler2D now, plate, haze, wide; uniform float fresh, busy; void main() { vec4 b = texture(plate, uv); vec3 c = texture(now, uv).rgb; if (texture(wide, uv).r > .02 || busy > 1. && b.a > .9) { o = b; return; } vec3 g = lamp(c, b.rgb, texture(haze, uv).rgb), t = c / max(g, .3), e = abs(t - b.rgb); float d = max(e.r, max(e.g, e.b)), k = 1. / (1. + b.a * 40.); if (b.a > .5) { float s = dot(t, b.rgb) / max(dot(b.rgb, b.rgb), .001); vec3 r = t - s * b.rgb; k = d < .05 ? max(k, mix(.03, .006, busy)) : dot(r, r) < .012 && s > .2 ? (s > 1. ? .03 : mix(.002, 0., busy)) : mix(.012, .002, busy); } if (fresh > .5) { k = 1.; } o = vec4(mix(b.rgb, t, k), min(1., b.a + .04)); if (fresh > .5) o.a = .04; }`,
+
+  // The person's own colours, spread out over the area around them.
+  tint: `uniform sampler2D now, mask; void main() { vec4 s = vec4(0); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { vec2 q = uv + (vec2(x, y) - 1.5) * 4. * px; float w = smoothstep(.85, .99, texture(mask, q).r); s += vec4(texture(now, q).rgb, 1) * w; } o = s / 16.; }`,
+
+  // First guess, at half size: is this pixel the person? Three opinions: the tracker, the skeleton, and whether it looks different from the empty room.
+  guess: `${SWAY} ${LAMP} uniform sampler2D now, plate, haze, mask, wide, bones, tint; uniform vec4 how; float sure(float v) { v = clamp(v, .004, .996); return log(v / (1. - v)); } void main() { if (texture(wide, uv).r < .02) { o = vec4(0, 1, 0, 0); return; }
+      vec3 c = vec3(0), b = vec3(0); float known = 1.; for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 q = uv + vec2(x, y) * 1.5 * px; c += texture(now, q).rgb; vec4 k = texture(plate, q); b += k.rgb; known = min(known, k.a); } c /= 9.; b /= 9.; b *= lamp(c, b, texture(haze, uv).rgb); known = smoothstep(.1, .5, known);
+      float m = texture(mask, uv).r, core = texture(bones, uv).r, prior = sure(m), lo = m, hi = m;
+      if (how.z > 0.) { float r = how.z + how.w * length(sway()); for (int i = 0; i < 8; i++) { float a = float(i) * .7854, v = texture(mask, uv + vec2(cos(a), sin(a)) * r * px).r; lo = min(lo, v); hi = max(hi, v); } prior = clamp(.35 * prior, sure(lo), sure(hi)); } // a late outline can be off by this much, mostly where you move
+      prior += 5. * core * step(.3, m) * (how.z > 0. ? .35 : 1.);
+      vec4 t = texture(tint, uv); vec3 f = t.a > .001 ? t.rgb / t.a : vec3(.5); float tell = smoothstep(.06, .2, length(f - b));
+      float s = clamp(dot(c, b) / max(dot(b, b), .001), .5, 1.05), full = length(c - b), off = length(c - s * b), dark = smoothstep(how.x, how.x * 2., full) * (1. - smoothstep(how.y, how.y * 2., off));
+      float same = 1. - smoothstep(how.x * .6, how.x * 1.6, full), other = smoothstep(how.y, how.y * 3., off);
+      float p = prior + known * (other * mix(3., 7., smoothstep(.25, .6, texture(wide, uv).g)) - same * (1.5 + 5.5 * tell) - dark * 2.5 * (1. - core)); o = vec4(1. / (1. + exp(-p)), mix(1., s, known * (1. - other)), other * known, 1); }`,
+  calm: `uniform sampler2D pic; void main() { float s = 0., n = 0.; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { float k = exp(-float(x * x + y * y) / 3.); s += k * texture(pic, uv + vec2(x, y) * 2. * px).r; n += k; } o = vec4(s / n); }`,
+
+  // The outline itself, at full size. Near the edge every pixel is a mix of person and room. The room's part is known, so the person's share can be worked out, and the old room taken out of the colour.
+  cut: `uniform sampler2D now, plate, haze, gain, guess, old, was; uniform float steady; void main() { vec3 c = texture(now, uv).rgb; float lo = 1., hi = 0.; for (int i = 0; i < 9; i++) { float g = texture(guess, uv + vec2(i % 3 - 1, i / 3 - 1) * 6. * px).r; lo = min(lo, g); hi = max(hi, g); }
+      if (hi < .04) { o = vec4(.5, .5, .5, 0); return; } if (lo > .96) { o = vec4(c, 1); return; }
+      vec4 pl = texture(plate, uv); vec3 sharp = c, lit = texture(haze, uv).rgb, b; c = c * 2.; b = pl.rgb * 2.; for (int i = 0; i < 9; i++) if (i != 4) { vec2 d = vec2(i % 3 - 1, i / 3 - 1); float k = dot(d, d) > 1.5 ? .5 : 1.; c += k * texture(now, uv + d * px).rgb; b += k * texture(plate, uv + d * px).rgb; } c /= 8.; b *= lit / 8.; float g = texture(guess, uv).r, soft = smoothstep(.25, .75, g), known = smoothstep(.3, .8, pl.a);
+      // what is around: person here, room there, and how much of the room's light the person's shadow takes away
+      vec3 fs[24]; float fk[24]; vec3 sf = vec3(0); float sn = 1e-5, shade = 0., ns = 0., most = max(1.15, 1.05 * dot(texture(gain, vec2(.5)).rgb, vec3(1)) / dot(lit, vec3(1))), mine = dot(c, b) / max(dot(b, b), .001);
+      for (int i = 0; i < 24; i++) { float a = float(i) * 2.39996, r = 3. + 22. * float(i) / 24.; vec2 q = uv + vec2(cos(a), sin(a)) * r * px; vec3 f = texture(now, q).rgb; float t = texture(guess, q).r, near = exp(-r / 14.); fs[i] = f; fk[i] = smoothstep(.85, .97, t) * near; sf += f * fk[i]; sn += fk[i];
+        if (t < .06) { vec3 e = texture(plate, q).rgb * lit; float s = clamp(dot(f, e) / max(dot(e, e), .001), .3, most), k = near * (exp(-(s - mine) * (s - mine) / .008) + .02); shade += k * s; ns += k; } }
+      if (ns > 1e-4) b *= shade / ns;
+      float sa = 0., sw = 1e-5; for (int i = 0; i < 24; i++) { if (fk[i] < .001) continue; vec3 d = fs[i] - b; float dd = dot(d, d), al = clamp(dot(c - b, d) / max(dd, 1e-4), 0., 1.); vec3 e = c - mix(b, fs[i], al); float w = fk[i] * exp(-dot(e, e) / .003) * smoothstep(.002, .03, dd); sa += w * al; sw += w; }
+      float trust = known * smoothstep(.0005, .03, sw), a = mix(soft, clamp((sa / sw - .06) / .88, 0., 1.), trust); a = mix(a, soft, smoothstep(0., .02, max(g - .97, .03 - g)));
+      vec3 before = texture(was, uv).rgb; float past = texture(old, uv).a, moved = smoothstep(.03, .1, length(c - before)); a = clamp(a, smoothstep(.6, .97, g), smoothstep(.02, .3, g)); a = mix(a, past, steady * (1. - moved));
+      vec3 f = clamp((sharp - (1. - a) * b) / max(a, .05), 0., 1.), near = sf / sn; f = mix(sharp, f, known); if (sn > .001) f = mix(near, f, smoothstep(.1, .6, a)); o = vec4(f, a); }`,
+
+  // Your shadow: how much darker each spot of the room is than when it was empty. Blue counts how much of the spot is not covered by you.
+  shade: `uniform sampler2D now, plate, haze, guess, old; void main() { float cb = 0., bb = 0., rest = 0., n = 0.; vec3 g = texture(haze, uv).rgb; for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) { vec2 q = uv + (vec2(x, y) - 1.5) * px; vec4 b = texture(plate, q); vec3 c = texture(now, q).rgb, e = b.rgb * g; float w = smoothstep(.3, .8, b.a) * (1. - smoothstep(.02, .3, texture(guess, q).r)); cb += w * dot(c, e); bb += w * dot(e, e); rest += w * dot(c, c); n += w; }
+      float s = cb / max(bb, 1e-4), odd = (rest - s * cb) / max(n, 1e-4), d = (1. - s) * smoothstep(.025, .07, 1. - s) * step(.25, s) * smoothstep(.006, .002, odd); vec4 now4 = vec4(d, 0, 1, 1) * n / 16.; o = mix(now4, texture(old, uv), .5); }`,
+  shadeOut: 'uniform sampler2D pic; void main() { vec4 a = texture(pic, uv); o = vec4(vec3(a.r / max(a.b, .02) * smoothstep(.02, .2, a.b)), 1); }',
+
+  // What goes onto the tape: you in colour, below that your outline, below that your shadow. The colour is stored as if the camera had never adjusted its brightness.
+  tape: `uniform sampler2D me, shadow, gain; void main() { float y = uv.y * ${TALL}.; if (y < ${H}.) o = vec4(texture(me, vec2(uv.x, y / ${H}.)).rgb / texture(gain, vec2(.5)).rgb * .8, 1); else if (y < ${H * 2}.) o = vec4(vec3(texture(me, vec2(uv.x, y / ${H}. - 1.)).a), 1); else o = vec4(vec3(uv.x < .25 ? texture(shadow, vec2(uv.x * 4., (y - ${H * 2}.) / 180.)).r * 1.6 : 0.), 1); }`,
+  tapeShade: `uniform sampler2D pic; void main() { o = vec4(vec3(max(0., texture(pic, vec2(clamp(uv.x, .004, .99) * .25, (${H * 2}. + clamp(uv.y, .01, .99) * 180.) / ${TALL}.)).r - .02) / 1.6), 1); }`,
+  tapeMe: `uniform sampler2D pic, gain; uniform float show; void main() { vec2 p = vec2(uv.x, clamp(uv.y, .001, .999)); float a = clamp((texture(pic, vec2(p.x, (p.y + 1.) * ${H / TALL})).r - .05) / .9, 0., 1.), line = 1.1 - show * 1.2, beam = show < 1. ? exp(-pow((uv.y - line) / .012, 2.)) * smoothstep(.02, .5, a) : 0.;
+      vec3 c = min(texture(pic, vec2(p.x, p.y * ${H / TALL})).rgb * texture(gain, vec2(.5)).rgb / .8, 1.); a *= show < 1. ? smoothstep(line - .01, line + .01, uv.y) : 1.; a = max(a, beam); o = vec4(mix(c, vec3(.75, .93, 1), beam) * a, a); }`,
+
+  // Everything together: your room, the visitor's shadow, the visitor behind or in front of the furniture and of you. edge: how the visitor's outline is dressed (glow, white border, light from the room, softness).
+  all: `uniform sampler2D now, me, them, aura, shadow, deep, mine, theirs; uniform vec4 edge; uniform float push, far, scale, here, sweep; void main() {
+      vec3 c = texture(now, uv).rgb; vec4 m = texture(me, uv), f = texture(them, uv); vec4 room = texture(deep, uv);
+      if (here > 0.) {
+        float limb = texture(theirs, uv).g, k = m.a * smoothstep(-.05, .05, push + limb - texture(mine, uv).g), hide = room.g > .02 ? smoothstep(.25, .4, far + limb - scale / room.g) : 0., halo = texture(aura, uv).a, a = f.a;
+        c *= 1. - here * texture(shadow, uv).r * (1. - m.a);
+        if (edge.w > 0.) { float s = 0.; for (int i = 0; i < 12; i++) { float t = float(i) * 2.39996, r = 1. + 2.6 * float(i) / 12.; s += texture(them, uv + vec2(cos(t), sin(t)) * r * px).a; } a = mix(a, smoothstep(.12, 1., (s + a) / 13.), edge.w); }
+        vec3 them3 = f.rgb / max(f.a, .004); if (edge.z > 0.) them3 = mix(them3, textureLod(now, uv, 4.5).rgb, edge.z * smoothstep(.2, .65, 1. - halo));
+        float ring = 0.; if (edge.y > 0.) { for (int i = 0; i < 24; i++) { float t = float(i) * .2618; ring = max(ring, texture(them, uv + vec2(cos(t), sin(t)) * edge.y * px).a); } ring = smoothstep(.35, .65, ring); }
+        a *= 1. - hide; float glow = edge.x * pow(clamp(halo * 1.6, 0., 1.), 1.5) * (1. - a) * (1. - hide) * (1. - k);
+        c = mix(c, vec3(.97), ring * (1. - hide) * (1. - k)); c = 1. - (1. - c) * (1. - glow * vec3(.78, .92, 1.)); c = mix(c, mix(them3, m.rgb, k), a); }
+      if (sweep > 0. && room.r > .03) { // a wall of light moves through your room and leaves the shape of things glowing behind it
+        float z = 1. / room.r, s = sweep * 8., past = s - z, front = exp(-pow(past / (.05 + .035 * z), 2.)), wake = step(0., past) * exp(-past * 1.1), rings = room.b * smoothstep(.75, 1., sin(z * 40.)), rim = 0.;
+        for (int i = 0; i < 4; i++) { vec2 d = vec2(i % 2 * 2 - 1, i / 2 * 2 - 1) * 1.5 * px; rim += abs(texture(deep, uv + d).r - room.r); } rim = smoothstep(.02, .09, rim / room.r);
+        c = 1. - (1. - c) * (1. - vec3(.55, .84, 1.) * clamp(front * .55 + wake * (.07 + .5 * rim + .4 * rings), 0., 1.)); }
+      o = vec4(c, 1); }`,
+  // In a call: the picture goes out in colour, below that the outline, below that its number as 15 black or white squares.
+  send: `uniform sampler2D pic; uniform float number, check; void main() { float y = uv.y * ${OUT}.; if (y < ${OH}.) o = vec4(texture(pic, vec2(uv.x, y / ${OH}.)).rgb, 1); else if (y < ${OH * 2}.) o = vec4(vec3(texture(pic, vec2(uv.x, y / ${OH}. - 1.)).a), 1); else { int i = int(uv.x * 15.); o = vec4(vec3(float(i < 12 ? int(number) >> i & 1 : int(check) >> (i - 12) & 1)), 1); } }`,
+  // The visitor is a life-size cut-out standing upright on your floor. Every point of it goes from their camera's view to its real place in metres, and from there into your camera's view.
+  guest: [HEAD + EYE + 'uniform float flip, lift; uniform vec3 mine; uniform vec4 box; uniform vec3 at; out vec2 p; void main() { p = mix(box.xy, box.zw, vec2(gl_VertexID & 1, gl_VertexID >> 1)); vec3 m = eye(vec3(p.x + at.z, p.y, at.y), mine); gl_Position = vec4((m.xy * 2. * K + vec2(0, lift * m.z)) * vec2(1, -flip), 0, m.z); }',
+    EYE + `uniform sampler2D pic; uniform vec3 light, theirs, at, legs; uniform float show; in vec2 p; void main() { float high = p.y, tall = p.y, knee = legs.x + .45; // legs that ended at the edge of their picture are stretched down to your floor; legs: where they end, where they should end, 1 if that is on the floor
+      if (legs.y < legs.x && tall < knee) { float t = (knee - tall) / (knee - legs.y), b = (knee - legs.y) / .45; tall = knee - .45 * (b * t + (1. - b) * t * t); }
+      vec3 from = eye(vec3(p.x, tall, at.x), theirs); vec2 p = .5 + from.xy / from.z * K; if (from.z < .05 || p != clamp(p, 0., 1.002)) { o = vec4(0); return; } float y = clamp(p.y, .003, .997) * ${OH / OUT}, a = clamp((texture(pic, vec2(p.x, y + ${OH / OUT})).r - .06) / .88, 0., 1.), line = show * 2.4 - .2, beam = show < 1. ? exp(-pow((tall - line) / .035, 2.)) * smoothstep(.02, .5, a) : 0.;
+      a *= smoothstep(0., .03, p.x) * smoothstep(1., .97, p.x) * smoothstep(0., .04, p.y) * mix(1., smoothstep(legs.y - .004, legs.y + .025, high), legs.z) * (show < 1. ? smoothstep(line + .02, line - .02, tall) : 1.); a = max(a, beam); vec3 c = min(texture(pic, vec2(p.x, y)).rgb * light, 1.); o = vec4(mix(c, vec3(.75, .93, 1), beam) * a, a); }`],
+  spots: [HEAD + EYE + 'uniform float flip; uniform float lift; uniform vec3 mine; uniform vec4 box; out vec2 p; void main() { p = mix(box.xy, box.zw, vec2(gl_VertexID & 1, gl_VertexID >> 1)); vec3 m = eye(vec3(p.x, 0, p.y), mine); gl_Position = vec4((m.xy * 2. * K + vec2(0, lift * m.z)) * vec2(1, -flip), 0, m.z); }',
+    'uniform vec4 feet; uniform vec2 mid; in vec2 p; float spot(vec2 d, float r) { return exp(-dot(d, d) / r / r); } void main() { o = vec4(vec3(min(.7, .5 * spot(p - feet.xy, .12) + .5 * spot(p - feet.zw, .12) + .32 * spot(p - mid, .3))), 1); }'],
+  // Distances come in small and blurry. Neighbours of the same colour belong to the same thing, which pulls the borders of the furniture onto the real ones.
+  sharp: `uniform sampler2D rough, plate; void main() { vec3 c = texture(plate, uv).rgb; vec3 s = vec3(0); float n = 0., top = 0.; for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) { vec2 q = uv + vec2(x, y) * 2.4 * px; vec3 d = texture(plate, q).rgb - c, v = texture(rough, q).rgb; float w = exp(-dot(d, d) / .003 - float(x * x + y * y) / 10.); s += w * v; n += w; top = max(top, v.g); } s /= n; o = vec4(s.r, top * smoothstep(.35, .65, s.g / max(top, .001)), s.b, 1); }`,
+  plain: 'uniform sampler2D pic; void main() { o = vec4(texture(pic, uv).rgb, 1); }',
+  whole: 'uniform sampler2D pic; void main() { vec4 c = texture(pic, uv); o = vec4(c.rgb * c.a, c.a); }',
+};
+
+class Painter {
+  constructor(w, h) {
+    const c = this.c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const gl = this.gl = c.getContext('webgl2', { alpha: false, antialias: false, powerPreference: 'high-performance' });
+    if (!gl || !gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) throw new Error('this browser is missing WebGL 2');
+    this.looks = {};
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+  look(name) { // drawing programs are built the first time they are needed
+    if (this.looks[name]) return this.looks[name];
+    const { gl } = this, p = gl.createProgram(), [v, f] = Array.isArray(LOOKS[name]) ? LOOKS[name] : [WHOLE, LOOKS[name]];
+    for (const [type, s] of [[gl.VERTEX_SHADER, v], [gl.FRAGMENT_SHADER, HEAD + px + 'in vec2 uv; out vec4 o;\n' + f]]) {
+      const h = gl.createShader(type);
+      gl.shaderSource(h, s); gl.compileShader(h); gl.attachShader(p, h);
+      if (!gl.getShaderParameter(h, gl.COMPILE_STATUS)) throw new Error(name + ': ' + gl.getShaderInfoLog(h));
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(name + ': ' + gl.getProgramInfoLog(p));
+    return this.looks[name] = { p, at: {} };
+  }
+  sheet(w, h, kind = 'RGBA8') { // a picture that lives on the graphics chip
+    const { gl } = this, t = gl.createTexture(), [format, type] = { RGBA8: [gl.RGBA, gl.UNSIGNED_BYTE], R8: [gl.RED, gl.UNSIGNED_BYTE], RGBA16F: [gl.RGBA, gl.HALF_FLOAT], NUMBERS: [gl.RGBA, gl.FLOAT] }[kind], inside = kind === 'NUMBERS' ? gl.RGBA16F : gl[kind];
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, inside, w, h, 0, format, type, null);
+    for (const [k, x] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, x);
+    const f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { t, f, w, h, kind, format, type };
+  }
+  load(s, pic) { // a picture or a list of numbers goes in
+    const { gl } = this;
+    gl.bindTexture(gl.TEXTURE_2D, s.t);
+    if (ArrayBuffer.isView(pic)) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, s.w, s.h, s.format, s.type, pic);
+    else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, pic);
+  }
+  to(s, box) { // where the next drawing goes: a sheet, or a part of the canvas counted from its top left
+    const { gl } = this, [x, y, w, h] = box || [0, 0, s?.w ?? this.c.width, s?.h ?? this.c.height];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, s?.f || null);
+    gl.viewport(x, s ? y : this.c.height - y - h, w, h);
+    this.flip = s ? -1 : 1;
+  }
+  draw(name, set = {}) {
+    const { gl } = this, look = this.look(name);
+    let unit = 0;
+    gl.useProgram(look.p);
+    for (const [k, v] of Object.entries({ flip: this.flip, ...set })) {
+      const at = look.at[k] === undefined ? look.at[k] = gl.getUniformLocation(look.p, k) : look.at[k];
+      if (at === null) continue;
+      if (v?.t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, v.t); gl.uniform1i(at, unit++); }
+      else if (v instanceof Float32Array) gl[v.size === 4 ? 'uniform4fv' : 'uniform3fv'](at, v);
+      else if (Array.isArray(v)) gl[`uniform${v.length}fv`](at, v);
+      else gl.uniform1f(at, v);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+  wipe(s) { const { gl } = this; this.to(s); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+  drop(s) { this.gl.deleteTexture(s.t); this.gl.deleteFramebuffer(s.f); }
+  run(name, s, set) { this.to(s); this.draw(name, set); return s; }
+}
+
+function limbs(points) { // thick lines along the arms, legs, body and head, in picture pixels
+  const seg = new Float32Array(64), fat = new Float32Array(48); seg.size = 4;
+  if (!points) return { seg, fat };
+  const at = i => { const [x, y, z] = points[POINTS.indexOf(i)]; return [x, y, z / 100]; }, mid = (a, b, t = .5) => a.map((v, k) => lerp(v, b[k], t));
+  const S = [at(11), at(12)], P = [at(23), at(24)], neck = mid(...S), hips = mid(...P), ears = mid(at(7), at(8)), size = max(hypot(neck[0] - hips[0], neck[1] - hips[1]), 1.1 * hypot(S[0][0] - S[1][0], S[0][1] - S[1][1]), 20);
+  let n = 0; const line = (a, b, r) => { seg.set([a[0], a[1], b[0], b[1]], n * 4); fat.set([r * size, a[2], b[2]], n * 3); n++; };
+  line(ears, mid(ears, at(0)), .2); line(neck, mid(neck, ears, .6), .12); line(mid(neck, hips, .12), hips, .26); line(...S, .1); line(...P, .16);
+  for (const k of [0, 1]) {
+    line(mid(S[k], neck, .3), mid(P[k], hips, .2), .17);
+    line(at(11 + k), at(13 + k), .11); line(at(13 + k), at(15 + k), .085); // arms
+    line(P[k], at(25 + k), .16); line(at(25 + k), at(27 + k), .1); // legs
+  }
+  return { seg, fat }; // hands and feet are left to the other two opinions
+}
+
+// Cuts one person out of their room.
+class Scissors {
+  constructor(p) {
+    this.p = p;
+    const s = (w, h, k) => p.sheet(w, h, k), two = (w, h, k) => [s(w, h, k), s(w, h, k)];
+    Object.assign(this, {
+      raw: s(W, H), now: two(W, H), plate: two(W, H, 'RGBA16F'), me: two(W, H), mask: s(SW, SH, 'R8'), late: s(SW, SH, 'R8'), wide: two(160, 90), bones: s(160, 90, 'RGBA16F'),
+      haze: two(80, 45, 'RGBA16F'), gain: two(1, 1, 'RGBA16F'), even: s(80, 45, 'RGBA16F'), tint: two(80, 45, 'RGBA16F'), guess: two(SW, SH), dark: two(320, 180), soft: two(320, 180), learned: 0, how: [.055, .035], spread: .05, loose: .04, swing: 1, steady: .55,
+    });
+    for (const g of this.gain) { p.to(g); p.gl.clearColor(1, 1, 1, 1); p.gl.clear(p.gl.COLOR_BUFFER_BIT); }
+  }
+  take(pic, crop) { // the newest camera picture
+    if (!pic.f) { this.p.load(this.raw, pic); pic = this.raw; }
+    this.now.reverse(); this.p.run('fit', this.now[0], { pic, crop });
+  }
+  forget() { for (const s of this.plate) this.p.wipe(s); this.learned = 0; }
+  redo(cells) { // these parts of the room have changed for good
+    const { p, plate } = this, { gl } = p, s = W / 32; gl.enable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 0);
+    for (const pic of plate) { p.to(pic); for (const c of cells) { gl.scissor(c % 32 * s, (c / 32 | 0) * s, s, s); gl.clear(gl.COLOR_BUFFER_BIT); } }
+    gl.disable(gl.SCISSOR_TEST);
+  }
+  cast() { // the shadow you throw into the room
+    const { p, dark, soft } = this; dark.reverse();
+    p.run('shade', dark[0], { now: this.now[0], plate: this.plate[0], haze: this.even, guess: this.guess[0], old: dark[1] });
+    p.run('blur', soft[0], { pic: dark[0], way: [1 / 320, 0], wide: 1.2 }); p.run('blur', soft[1], { pic: soft[0], way: [0, 1 / 180], wide: 1.2 });
+    return p.run('shadeOut', soft[0], { pic: soft[1] });
+  }
+  cut(mask, points, ways, late = 0) { // the person of the newest picture, on their own; ways: how far each joint has moved since that outline was made, late: how many milliseconds ago that was
+    const { p } = this, now = this.now[0], fresh = this.learned === 0 ? 1 : 0;
+    p.gl.disable(p.gl.BLEND);
+    const joint = new Float32Array(ways ? points.flatMap(([x, y], i) => [x, y, ...ways[i]]) : 60); joint.size = 4;
+    if (mask && ways) { p.load(this.late, mask); p.run('bring', this.mask, { pic: this.late, joint }); }
+    else if (mask) p.load(this.mask, mask); else p.wipe(this.mask);
+    const grow = 8 + min(late, 150) * this.spread; p.run('wide1', this.wide[1], { mask: this.mask, grow }); p.run('wide2', this.wide[0], { mask: this.wide[1], grow });
+    const wide = this.wide[0];
+    p.run('bones', this.bones, limbs(mask && points));
+    p.run('haze', this.haze[0], { now, plate: this.plate[0], wide, gain: this.gain[0] });
+    const { gl } = p; gl.bindTexture(gl.TEXTURE_2D, this.haze[0].t); gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+    p.run('gain', this.gain[1], { all: this.haze[0], old: this.gain[0] }); this.gain.reverse();
+    p.run('smear', this.haze[1], { pic: this.haze[0], way: [1 / 80, 0], wide: 6 }); p.run('smear', this.tint[1], { pic: this.haze[1], way: [0, 1 / 45], wide: 6 }); p.run('even', this.even, { pic: this.tint[1], gain: this.gain[0] });
+    p.run('tint', this.tint[0], { now, mask: this.mask }); p.run('smear', this.tint[1], { pic: this.tint[0], way: [1 / 80, 0], wide: 2.2 }); p.run('smear', this.tint[0], { pic: this.tint[1], way: [0, 1 / 45], wide: 2.2 });
+    p.run('guess', this.guess[1], { now, plate: this.plate[0], haze: this.even, gain: this.gain[0], mask: this.mask, wide, bones: this.bones, tint: this.tint[0], joint, how: [...this.how, ways ? 2 + min(late, 150) * this.loose : 0, this.swing] }); p.run('calm', this.guess[0], { pic: this.guess[1] });
+    this.me.reverse(); p.run('cut', this.me[0], { now, plate: this.plate[0], haze: this.even, gain: this.gain[0], guess: this.guess[0], bones: this.bones, old: this.me[1], was: this.now[1], steady: this.learned ? this.steady : 0 });
+    p.run('learn', this.plate[1], { now, plate: this.plate[0], haze: this.even, gain: this.gain[0], wide, fresh, busy: mask ? ways ? 2 : 1 : 0 }); this.plate.reverse(); this.learned++;
+  }
+}
+
+// ---------- the tape ----------
+async function warmUp(w, h) { // the video chip needs 2 or 3 seconds to get going, and the camera stands still meanwhile, so that happens while the page loads
+  const bits = [], plan = { codec: 'avc1.640033', width: w, height: h, avc: { format: 'annexb' } }, c = new OffscreenCanvas(w, h), out = new VideoEncoder({ output: b => bits.push(b), error() {} }), back = new VideoDecoder({ output: f => f.close(), error() {} });
+  try { c.getContext('2d').fillRect(0, 0, w, h); out.configure(plan); const f = new VideoFrame(c, { timestamp: 0 }); out.encode(f); f.close(); await out.flush(); back.configure({ codec: plan.codec, optimizeForLatency: true }); bits.forEach(b => back.decode(b)); await back.flush(); } catch {} // without the chip it still works, only slower
+  for (const x of [out, back]) if (x.state !== 'closed') x.close();
+}
+// Trying it alone: your own cut-out is recorded as real video, so it plays back exactly as smoothly as it was filmed.
+class Tape {
+  constructor(w, h) { Object.assign(this, { w, h, bits: [], notes: [], start: null, ready: [], fed: 0, loops: 0, now: null, broke: null }); }
+  async open() { // the first video format this computer can write
+    for (const codec of ['avc1.640033', 'avc1.4d0033', 'vp09.00.51.08', 'vp8']) {
+      const plan = { codec, width: this.w, height: this.h, bitrate: 24e6, framerate: 30, latencyMode: 'quality', ...(codec.startsWith('avc1') && { avc: { format: 'annexb' } }) };
+      if (!(await VideoEncoder.isConfigSupported(plan).catch(() => null))?.supported) continue;
+      this.codec = codec;
+      this.writer = new VideoEncoder({ output: c => { const data = new Uint8Array(c.byteLength); c.copyTo(data); this.bits.push({ type: c.type, at: c.timestamp, data }); }, error: e => { this.broke = e; } });
+      this.writer.configure(plan);
+      return this;
+    }
+    throw new Error('this browser cannot record video');
+  }
+  add(canvas, t, note) { // one more picture, filmed at time t
+    this.start ??= t;
+    const at = round((t - this.start) * 1000), last = this.notes.at(-1);
+    if (last && at <= last.at) return;
+    const f = new VideoFrame(canvas, { timestamp: at });
+    this.writer.encode(f, { keyFrame: !last }); f.close();
+    this.notes.push({ at, note });
+  }
+  async done() { await this.writer.flush(); this.writer.close(); this.end = this.notes.at(-1).at + 33333; this.byTime = new Map(this.notes.map(n => [n.at, n.note])); }
+  play(t) {
+    this.from = t;
+    this.reader = new VideoDecoder({ output: f => this.ready.push(f), error: e => { this.broke = e; } });
+    this.reader.configure({ codec: this.codec, codedWidth: this.w, codedHeight: this.h, optimizeForLatency: true });
+  }
+  at(t) { // the picture that belongs to time t; the tape starts over when it ends
+    const due = (t - this.from) * 1000;
+    while (this.reader.state === 'configured' && this.ready.length + this.reader.decodeQueueSize < 8) {
+      const b = this.bits[this.fed];
+      this.reader.decode(new EncodedVideoChunk({ type: b.type, timestamp: b.at + this.loops * this.end, data: b.data }));
+      if (++this.fed === this.bits.length) { this.fed = 0; this.loops++; }
+    }
+    let fresh = false;
+    while (this.ready.length && this.ready[0].timestamp <= due) { this.now?.pic.close(); const pic = this.ready.shift(), at = pic.timestamp % this.end; this.now = { pic, note: this.byTime.get(at), left: (this.end - at) / 1000, since: at / 1000 }; fresh = true; }
+    return fresh;
+  }
+  stop() { this.now?.pic.close(); this.now = null; this.ready.splice(0).forEach(f => f.close()); if (this.reader?.state === 'configured') this.reader.close(); }
+}
+
+// ---------- one side of the visit ----------
+const PATIENCE = 120; // milliseconds a picture may wait for the tracker when the computer is busy
+const EDGES = [['Edge: soft light', [0, 0, .5, 1]], ['Edge: halo', [.5, 0, 0, 1]], ['Edge: plain cut', [0, 0, 0, 0]]]; // how the visitor's outline is dressed: glow, border, light from your room, softness
+class Rate { // how many times a second something happens
+  constructor() { this.times = []; }
+  tick(t) { this.times.push(t); while (t - this.times[0] > 2000) this.times.shift(); }
+  get now() { const a = this.times; return a.length > 1 ? (a.length - 1) * 1000 / (a.at(-1) - a[0]) : 0; }
+}
+class Side {
+  constructor(tall, place = 0) { // place: 0 when you try it alone, otherwise the side your friend stands on
+    const paint = this.paint = new Painter(W, TALL), sheet = (...a) => paint.sheet(...a), flat = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c.getContext('2d'); };
+    Object.assign(this, {
+      place, body: new Body(tall), cutter: new Scissors(paint), view: flat(W, H), out: null,
+      film: sheet(4, 4), them: sheet(W, H), aura: [sheet(320, 180), sheet(320, 180)], shadow: sheet(320, 180), limbs: sheet(160, 90, 'RGBA16F'), nothing: sheet(4, 4), deep: null,
+      live: sheet(W, H), reel: [], spare: [], owed: [], waits: [], marks: [], trail: new Trail(), light: [.5, .5, .5], found: false, clear: false, known: 0, still: 0, show: 0, gap: .85, near: 0, stretch: 0, lift: 0, edge: 0, sweep: 0, behind: true, friend: null, tape: null, sendNote: null, n: 0, drawn: 0, fresh: false,
+      camera: new Rate(), screen: new Rate(), wait: 0, counted: 0, delay: 0, last: -1e9, missed: -1e9, answered: -1e9, drift: [0, 0],
+    });
+  }
+
+  // --- finding you ---
+  async open() {
+    const eyes = this.eyes = thread(watcher);
+    await new Promise((ok, no) => { eyes.onmessage = ({ data }) => data.ready ? ok() : no(new Error(data.error)); eyes.postMessage({ tools: TOOLS, model: MODEL, w: SW, h: SH }); });
+    eyes.onmessage = ({ data }) => this.seen(data);
+    for (const name in LOOKS) this.paint.look(name); // build every drawing program now, not in the middle of a picture
+    const ruler = this.ruler = thread(surveyor); // the room model is big, so it loads while you get ready
+    ruler.onmessage = ({ data }) => { if (data.ready) this.canMeasure = true; else if (data.deep) this.measured(data); else if (data.error) console.warn('room:', data.error); };
+    ruler.postMessage(DEPTHS);
+    return this;
+  }
+  look(pic, t) { // the camera has a new picture
+    const w = pic.displayWidth, h = pic.displayHeight, k = min(w / W, h / H), cw = W * k / w, ch = H * k / h, crop = [(1 - cw) / 2, (1 - ch) / 2, cw, ch], sheet = this.spare.pop() || this.paint.sheet(4, 4);
+    this.camera.tick(t);
+    this.paint.load(sheet, pic); this.reel.push({ sheet, crop, t, came: performance.now() }); this.owed.push(this.reel.at(-1));
+    this.next?.pic.close(); this.next = { t, pic, crop };
+    this.ask(); this.develop(); this.fresh ||= !!this.tape;
+  }
+  ask() {
+    if (this.busy || !this.next) return;
+    this.busy = this.next; this.busy.sent = performance.now(); this.next = null;
+    this.eyes.postMessage(this.busy, [this.busy.pic]);
+  }
+  seen(r) { // the tracker is done with a picture
+    const { t, sent } = this.busy, { body, trail } = this, now = performance.now();
+    this.busy = null; this.ask();
+    this.wait = lerp(this.wait || 16, now - sent, .05);
+    if (++this.counted === 90 && this.wait > 70) this.eyes.postMessage({ model: LIGHTER }); // a slower computer gets the smaller tracker
+    if (r.error) { console.warn('tracker:', r.error); return; }
+    if (r.flat) { body.see(r.flat, r.world, t); trail.add(r.mask, body.points, t, [body.x, body.z, ...body.feet.flat()]); this.last = t; } else this.missed = t;
+    this.found = t - this.last < 250; this.met ||= this.found; // it blinks now and then
+    this.answered = t; this.waits.push(now - this.owed[0].came); if (this.waits.length > 45) this.waits.shift(); // how long the oldest picture without an answer had to wait for it
+    this.owed = this.owed.filter(p => p.t > t); this.delay = min(PATIENCE, [...this.waits].sort((a, b) => a - b)[this.waits.length * .9 | 0]);
+    if (r.moved) this.moved(); else if (r.anew?.length) this.cutter.redo(r.anew);
+    this.drift = r.drift; this.light = r.light || this.light; this.known = r.known; this.still = r.still;
+    this.develop();
+    if (this.canMeasure && this.clear && this.known > .97 && !this.measuring && !this.deep) this.measure();
+  }
+
+  // --- cutting you out ---
+  // Every picture waits a moment, until the tracker has also seen what comes after it. Then its outline is known instead of guessed, even when the tracker cannot keep up with the camera. A recording waits as long as it takes, everything else at most PATIENCE.
+  develop() {
+    const now = performance.now(), { reel } = this, room = this.backlog < 3 || !!this.tape;
+    while (reel.length) {
+      const p = reel[0], ready = p.t <= (this.found ? this.last : this.answered), turn = this.tape ? ready || reel.length > 40 : ready && this.delay < 40 || now - p.came >= this.delay;
+      if (!turn) return;
+      reel.shift(); this.spare.push(p.sheet);
+      if (room) this.cutOut(p);
+    }
+  }
+  here(t) { // were you in the picture at that moment?
+    const { a, b } = this.trail; if (!b) return false;
+    return t > b.t ? t - b.t < 250 || t > this.answered && this.found : b.t - t < 125 || !!a && (t - a.t < 125 || b.t - a.t < 250 || this.missed < a.t);
+  }
+  cutOut({ sheet, crop, t }) {
+    const here = this.here(t), { mask, points, ways, late, spot } = here ? this.trail.at(t) : {}, { gl } = this.paint;
+    this.cutter.take(sheet, this.steady(crop)); this.cutter.cut(mask, points, ways, late);
+    this.share(t, here, points || this.body.points, spot || [this.body.x, this.body.z, ...this.body.feet.flat()]); this.fresh = true;
+    this.marks.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)); gl.flush();
+  }
+  steady([x, y, w, h]) { return [x + this.drift[0] * w, y + this.drift[1] * h, w, h]; } // put back in place if the laptop wobbled
+  get backlog() { // how many pictures the graphics chip still has to finish: when other programs keep it busy, a queue would only make you late
+    const { gl } = this.paint, { marks } = this;
+    while (marks[0] && gl.clientWaitSync(marks[0], 0, 0) !== gl.TIMEOUT_EXPIRED) gl.deleteSync(marks.shift());
+    return marks.length;
+  }
+  endTape() { const { tape } = this; this.tape = null; this.spare.push(...this.reel.splice(0).map(p => p.sheet)); this.spare.splice(6).forEach(s => this.paint.drop(s)); return tape; }
+
+  // --- knowing the room ---
+  startOver() { this.fromEmpty = true; this.cutter.forget(); this.eyes.postMessage({ forget: true }); } // nobody is in the picture now, so learn the room from here on
+  moved() { this.cutter.forget(); this.deep = null; this.measuring = false; this.bumped = performance.now(); } // somebody moved the laptop
+  measure() { // the empty room goes to the ruler
+    const { paint } = this;
+    this.measuring = true;
+    paint.to(null, [0, 0, W, H]); paint.draw('plain', { pic: this.cutter.plate[0] });
+    createImageBitmap(paint.c, 0, 0, W, H).then(pic => this.ruler.postMessage({ pic, size: [518, 294], kx: W / F, ky: H / F }, [pic]));
+  }
+  measured(r) { // distances come back; their blurry borders are pulled onto the edges in the picture
+    if (!this.measuring) return;
+    const { paint } = this, n = r.w * r.h, a = new Float32Array(n * 4), rough = paint.sheet(r.w, r.h, 'NUMBERS');
+    for (let i = 0; i < n; i++) { a[i * 4] = 1 / r.deep[i]; a[i * 4 + 1] = 1 / r.block[i]; a[i * 4 + 2] = r.ground[i]; }
+    paint.load(rough, a);
+    this.deep = paint.run('sharp', this.deepSheet ||= paint.sheet(W, H, 'RGBA16F'), { rough, plate: this.cutter.plate[0] }); paint.drop(rough);
+    this.walls = r.wall; this.floor = r.floor; this.body.scanned(r); this.sweep = .001; this.measuring = false;
+  }
+  get scale() { return this.floor ? clamp(this.body.cam.h / this.floor.h, .7, 1.45) : 1; } // the ruler is often a tenth off; your height corrects it
+
+  // --- passing it on ---
+  share(t, on, points, [x, z, ...feet]) {
+    const { paint, body: b, cutter } = this;
+    if (this.tape) {
+      const shadow = cutter.cast();
+      paint.to(null); paint.draw('tape', { me: cutter.me[0], shadow, gain: cutter.gain[0] });
+      this.tape.add(paint.c, t, { on, x, z, points });
+    } else if (this.sendNote && this.out?.desiredSize > 0) { // the picture gets a number, so your friend can find the measurements that belong to it
+      const n = this.n = (this.n + 1) % 4096; let ones = 0; for (let i = 0; i < 12; i++) ones += n >> i & 1;
+      paint.to(null, [0, 0, OW, OUT]); paint.draw('send', { pic: cutter.me[0], number: n, check: ones & 7 }); const f = new VideoFrame(paint.c, { timestamp: round(t * 1000), visibleRect: { x: 0, y: 0, width: OW, height: OUT } }); this.out.write(f).catch(() => f.close());
+      this.sendNote({ n, on, x, z, cut: b.cut, head: b.head, feet: [feet.slice(0, 2), feet.slice(2)], cam: { h: b.cam.h, a: b.cam.a }, light: this.light, points });
+    }
+  }
+
+  // --- putting you together ---
+  stand(note, dt) { // where your friend goes in your room
+    const { body: b } = this, mine = b.cam, both = this.found && max(note.z, b.z), step = dt / 1000;
+    this.near = clamp(this.near + (both && both < 1.2 ? step : both > 1.5 || !both ? -step : 0), 0, 2); this.tight = this.near >= 2 || (this.tight && this.near > 0);
+    const want = this.tight ? .42 : .85; this.gap += clamp(want - this.gap, -.4 * step, .4 * step); // always the same step to the side, a smaller one when you both sit at your laptops
+    let z = note.z, x = note.x + this.place * this.gap;
+    if (this.walls) { const u = x / z * cos(mine.a) * F / W + .5, wall = this.walls[clamp(round(u * 64 - .5), 0, 63)] * this.scale - .2; if (z > wall && wall > .8) { x *= wall / z; z = wall; } } // nobody stands inside a wall
+    // their picture ends somewhere, and in yours that edge can show: legs that stop in mid-air, or half a head
+    const v = H / 2 / F, edge = (v, c, z) => c.h - z / ahead(v, c) * fall(v, c), end = edge(v, note.cam, note.z), seen = max(0, edge(v, mine, z)), px = F / z, k = min(1, step * 4);
+    const short = note.cut ? max(0, end - seen) : 0, top = note.head ? 0 : edge(-v, note.cam, note.z) - edge(-v, mine, z); // how much is missing at the bottom and at the top, in metres
+    this.stretch = lerp(this.stretch, min(short, .45), k); // up to 45 cm of leg can be stretched without anyone noticing
+    this.lift = lerp(this.lift, (top < 0 ? -min(-top, max(0, seen - max(0, end))) : max(0, short - .45)) * px, k); // anything beyond that is pushed out of your picture, but never so far that somebody floats
+    return { x, z, shift: x - note.x, mine: [mine.h, cos(mine.a), sin(mine.a)], theirs: [note.cam.h, cos(note.cam.a), sin(note.cam.a)], lift: this.lift, legs: [end, end - this.stretch, note.cut && seen === 0 ? 1 : 0] };
+  }
+  carry(points, note, s) { // your friend's joints, moved from their picture to yours
+    return points.map(([x, y, z]) => {
+      const u = (x - W / 2) / F, v = (y - H / 2) / F, d = note.z / ahead(v, note.cam), low = s.mine[0] - (note.cam.h - d * fall(v, note.cam)), far = s.z * s.mine[1] - low * s.mine[2];
+      return [W / 2 + F * (u * d + s.shift) / far, H / 2 + F * (low * s.mine[1] + s.z * s.mine[2]) / far + s.lift, z];
+    });
+  }
+  draw(t) {
+    const { paint: p, cutter, body: b, friend } = this, { gl } = p, dt = min(100, t - this.drawn), alone = !this.place;
+    this.develop(); if (friend?.at(t)) { p.load(this.film, friend.now.pic); this.fresh = true; }
+    const note = friend?.now?.note, here = !!note?.on && (alone ? friend.now.left > .7 : t - friend.last < 2000), show = clamp(this.show + (here ? dt / 1100 : -dt / 500), 0, 1);
+    if (!this.fresh && show === this.show && !this.sweep) return;
+    this.drawn = t; this.fresh = false; this.show = show; this.screen.tick(t); gl.disable(gl.BLEND);
+    if (this.sweep) this.sweep = this.sweep < 1 ? this.sweep + dt / 2200 : 0;
+    const newest = this.tape && this.reel.at(-1); if (newest) p.run('fit', this.live, { pic: newest.sheet, crop: this.steady(newest.crop) }); // while you record yourself, you see yourself at once
+    const set = { now: newest ? this.live : cutter.now[0], me: cutter.me[0], mine: cutter.bones, them: this.nothing, aura: this.nothing, shadow: this.nothing, theirs: this.nothing, deep: this.deep || this.nothing, sweep: this.sweep && smooth(this.sweep), edge: EDGES[this.edge][1], here: 0, push: 0, far: 0, scale: this.scale };
+    if (note && show > 0) {
+      let far = note.z, points = note.points;
+      if (alone) { p.run('tapeMe', this.them, { pic: this.film, gain: cutter.gain[0], show }); p.run('tapeShade', this.shadow, { pic: this.film }); }
+      else {
+        const s = this.spot = this.stand(note, dt), w = note.z * .75, fz = s.z - note.z; far = s.z; points = this.carry(points, note, s);
+        this.tooHigh = here && note.head && far > 1.4 && b.cam.a < .15 && points[0][1] < .15 * F / far; // their head is there, but your camera looks too low to show it
+        p.wipe(this.them); p.to(this.them); p.draw('guest', { pic: this.film, mine: s.mine, theirs: s.theirs, box: [note.x - w, -.6, note.x + w, 3.2], at: [note.z, s.z, s.shift], light: this.light.map((c, i) => clamp((c / note.light[i]) ** .3, .8, 1.2)), show, lift: s.lift * 2 / H, legs: s.legs });
+        p.wipe(this.shadow); p.to(this.shadow); p.draw('spots', { mine: s.mine, lift: s.lift * 2 / H, box: [s.x - .9, s.z - .8, s.x + .9, s.z + .8], feet: note.feet.flatMap(([x, z]) => [x + s.shift, z + fz]), mid: [s.x, s.z] });
+      }
+      const wide = clamp(5.5 / far, 1.1, 2.6); // the farther away, the finer the edge
+      p.run('blur', this.aura[1], { pic: this.them, way: [1 / 320, 0], wide });  p.run('blur', this.aura[0], { pic: this.aura[1], way: [0, 1 / 180], wide }); p.run('bones', this.limbs, limbs(points));
+      const d = far - b.z; if (abs(d) > .1) this.behind = d > 0; // two people this close keep the order they had
+      Object.assign(set, { them: this.them, aura: this.aura[0], shadow: this.shadow, theirs: this.limbs, here: smooth(show * 1.5), push: this.found ? this.behind ? max(d, .12) : min(d, -.12) : -9, far: alone ? 0 : far });
+    }
+    p.to(null, [0, 0, W, H]); p.draw('all', set);
+    this.view.setTransform(-1, 0, 0, 1, W, 0); this.view.drawImage(p.c, 0, 0, W, H, 0, 0, W, H); // like a mirror
+  }
+}
+async function pictures(track, use) { // every picture of a camera or a call, even when the screen is too busy to show them all
+  const reader = new MediaStreamTrackProcessor({ track, maxBufferSize: 5 }).readable.getReader();
+  for (;;) { const { value, done } = await reader.read(); if (done) return; try { use(value); } catch (e) { value.close(); console.error(e); } }
+}
+class Line { // your friend's pictures and measurements arrive separately; the number on each picture brings them back together
+  constructor() { this.notes = new Map(); this.last = -1e9; this.reader = thread(counter); this.reader.onmessage = ({ data }) => { this.reading = false; if (this.over || data.n < 0) data.pic.close(); else { this.got?.pic.close(); this.got = data; } this.read(); }; }
+  watch(track) { pictures(track, pic => { this.next?.close(); this.next = pic; this.read(); }); }
+  read() { // one picture at a time, and always the newest one
+    const pic = this.next; if (this.reading || !pic) return;
+    this.next = null; if (this.over) return pic.close();
+    this.reading = true; this.reader.postMessage({ pic, part: CODE / OUT }, [pic]);
+  }
+  hear(note) { this.notes.set(note.n, note); if (this.notes.size > 400) this.notes.delete(this.notes.keys().next().value); }
+  at(t) { const g = this.got, note = g && this.notes.get(g.n); if (!note) return false; this.now?.pic.close(); this.now = { ...g, note }; this.got = null; this.last = t; return true; }
+  stop() { this.over = true; this.now?.pic.close(); this.got?.pic.close(); this.now = this.got = null; this.reader.terminate(); }
+}
+
+// ---------- the page ----------
+const $ = id => document.getElementById(id), panel = $('panel'), say = html => { panel.innerHTML = html; panel.hidden = !html; }, write = (id, s) => { if ($(id).textContent !== s) $(id).textContent = s; }, hint = s => write('hint', s);
+const LETTERS = 'abcdefghjkmnpqrstuvwxyz23456789', newCode = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b, i) => (i === 4 ? '-' : '') + LETTERS[b % 31]).join(''), CODED = /^[a-z0-9]{4}-?[a-z0-9]{4}$/i;
+let side, me, stage = '', since = 0, shot = 0, edgeShown = -1e9, speeds = false, dim = 0;
+const go = s => { stage = s; since = performance.now(); side.clear ||= s !== 'empty'; }; // clear: nobody stands in the way, so the room can be measured
+const bell = (() => { // the sound of someone arriving, made here so nothing has to load
+  const rate = 22050, n = round(rate * 1.4), d = new DataView(new ArrayBuffer(44 + n * 2)), put = (at, s) => [...s].forEach((c, i) => d.setUint8(at + i, c.charCodeAt(0)));
+  put(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); put(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, rate, true); d.setUint32(28, rate * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); put(36, 'data'); d.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) d.setInt16(44 + i * 2, 32767 * [392, 587, 880].reduce((v, f, k) => { const t = i / rate - k * .13; return t > 0 ? v + .09 * sin(2 * Math.PI * f * t) * min(t / .03, exp(-6 * (t - .03))) : v; }, 0), true);
+  return new Audio(URL.createObjectURL(new Blob([d], { type: 'audio/wav' })));
+})(), chime = () => { bell.currentTime = 0; bell.play().catch(() => {}); };
+
+async function begin(place, talk) { // camera, microphone, body tracker
+  if (!window.VideoEncoder || !window.MediaStreamTrackGenerator || !window.MediaStreamTrackProcessor) throw new Error('this browser is too old. Use a new version of Chrome.');
+  const video = { width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: 30 }, facingMode: 'user' }, ask = audio => navigator.mediaDevices.getUserMedia({ video, audio }), tall = +$('tall').value;
+  try { localStorage.tall = tall; } catch {}
+  say(`<p>Asking for the camera${talk ? ' and microphone' : ''}.</p>`);
+  me = await ask(talk && { echoCancellation: true, noiseSuppression: true }).catch(e => { if (talk && e.name === 'NotFoundError') return ask(false); throw e; });
+  say('<p>Loading the body tracker. About 10 seconds the first time.</p>');
+  side = new Side(tall, place); $('c').replaceWith(side.view.canvas); side.view.canvas.id = 'c'; await Promise.all([side.open(), talk ? warmUp(OW, OUT) : warmUp(W, TALL)]); say(''); go('empty');
+  let seen = performance.now(), beat = seen, waking = false, eye = me;
+  const watch = () => { let start; pictures(eye.getVideoTracks()[0], pic => { const at = pic.timestamp / 1000; seen = performance.now(); start ??= seen - at; side.look(pic, start + at); }); };
+  const wake = async () => { // the camera went quiet: open it again without ending the call
+    waking = true;
+    try { eye.getVideoTracks().forEach(t => t.stop()); eye = await navigator.mediaDevices.getUserMedia({ video }); watch(); } catch (e) { console.warn(e); }
+    seen = performance.now(); waking = false;
+  };
+  watch();
+  let broke = 0;
+  (function loop() {
+    requestAnimationFrame(loop); const t = performance.now(); if (t - beat > 1000) seen = t; beat = t; // coming back from another tab is not a frozen camera
+    try { side.draw(t); broke = 0; } catch (e) { if (!broke++) console.error(e); if (broke === 30) say('<p>The picture stopped working. Reload the page to start again.</p>'); }
+    if (waking || t - seen > 4500) { hint('The camera stopped. Opening it again.'); if (!waking) wake(); } else guide(t);
+    side.tape?.broke && console.error(side.tape.broke);
+  })();
+}
+
+const due = {}, told = {}; let saying, until = 0;
+function remind(now, wishes) { // one at a time, each said once and then not again for a while
+  for (const [s, on] of wishes) due[s] = on ? due[s] || now : 0;
+  if (!due[saying]) until = 0;
+  const [s] = now > until && wishes.find(([s]) => due[s] && now - due[s] > 1500 && now - (told[s] ?? -1e9) > 20000) || [];
+  if (s) { saying = s; told[s] = now; until = now + 4000; }
+  return now < until ? saying : '';
+}
+function guide(now) { // one short instruction at a time, big enough to read from across the room
+  const t = (now - since) / 1000, left = n => max(1, Math.ceil(n - t)), fps = side.camera.now;
+  dim = fps && fps < 21 ? dim + 1 : 0;
+  write('note', speeds ? `camera ${fps.toFixed(0)} a second · tracking ${side.wait.toFixed(0)} ms · screen ${side.screen.now.toFixed(0)} a second${side.deep ? ' · room measured' : ''}` : now - edgeShown < 1800 ? EDGES[side.edge][0] : dim > 240 ? 'Your camera is slow. Turning on more lights usually fixes that.' : '');
+  if (shot) { const s = (now - shot) / 1000; hint(s < 3 ? String(3 - Math.floor(s)) : ''); if (s > 3) { shot = 0; side.view.canvas.toBlob(p => { const a = document.createElement('a'); a.href = URL.createObjectURL(p); a.download = 'come-over.jpg'; a.click(); }, 'image/jpeg', .94); } return; }
+  const alone = !side.place;
+  if (stage === 'empty') { // the app learns your room while nobody is in it
+    const gone = !side.found && t > (side.met ? 2.5 : 9); // you just pressed a button, so you are still somewhere near the laptop
+    if (gone && side.still > 300 && !side.fromEmpty) side.startOver();
+    if (gone && side.known > .97 && (side.still > 1300 || t > 14)) go('back');
+    else hint(gone && side.still > 300 ? 'Hold on. Learning your room.' : t < 9 ? 'Step out of the picture.' : 'No way out? Press space.');
+  } else if (stage === 'back') { if (!side.found) hint('Got it. Come back in.'); else go(alone ? 'ready' : 'call'); }
+  else if (stage === 'ready') { if (!side.found) { since = now; hint('Step into the picture.'); } else if (t < 3) hint(`Recording you in ${left(3)}.`); else roll(); }
+  else if (stage === 'tape') { hint(`Walk around. ${left(12)}`); if (t > 12) replay(); }
+  else if (stage === 'together' && side.bumped > since) hint('The laptop moved. Press R to record again.');
+  else if (stage === 'together') hint(t < 1.5 ? '' : t < 7 ? 'Now go stand next to yourself.' : t < 11 ? 'P takes a photo.' : t < 15 ? 'R records again.' : t < 19 ? 'H changes the edge.' : '');
+  else if (stage === 'call' && side.bumped > since && !side.deep && now - side.bumped < 20000) hint('The laptop moved. Step out of the picture for a moment.');
+  else if (stage === 'call' && !side.friend?.now) hint(t < 4 ? 'Good. Your friend can come in now.' : '');
+  else if (stage === 'call') hint(remind(now, [['Step back. Your friend can’t see your head.', side.found && !side.body.face], ['Tilt your screen back to see their head.', side.tooHigh]]) || (t < 5 ? 'Walk around each other.' : ''));
+}
+
+async function roll() { // trying it alone: record yourself
+  go('opening'); hint(''); side.friend?.stop(); side.friend = null; side.show = 0;
+  side.tape = await new Tape(W, TALL).open(); go('tape');
+}
+async function replay() { // then let that recording step out of you, over and over
+  const tape = side.endTape(); go('opening'); hint('');
+  if (tape.notes.length < 60) return go('ready');
+  await tape.done(); tape.play(performance.now() + 150); side.friend = tape; side.show = 0; chime(); go('together');
+}
+
+async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.now?.note.on || say(`<p>${why(e)}</p>`)); return p; } // once you are connected, the meeting server no longer matters
+function meet(data, call) { // measurements travel on one line, picture and voice on the other
+  const friend = side.friend ||= new Line(), gone = () => { if (side.friend !== friend || friend.over) return; friend.over = true; hint('They left.'); go('over'); };
+  if (data) {
+    data.on('open', () => { side.sendNote = n => data.open && data.send(n); });
+    data.on('data', n => { if (n?.cam && n.feet && n.light && n.points) friend.hear(n); });
+    data.on('close', gone);
+  }
+  if (call) {
+    call.on('stream', s => { const [track] = s.getVideoTracks(); if (!track || friend.voice) return; friend.watch(track); const v = friend.voice = new Audio(); v.srcObject = new MediaStream(s.getAudioTracks()); v.play().catch(() => {}); say(''); chime(); if (stage === 'call') go('call'); });
+    call.on('close', gone);
+    setTimeout(() => call.peerConnection?.getSenders().filter(s => s.track?.kind === 'video').forEach(s => { const p = s.getParameters(); if (p.encodings?.[0]) { p.encodings[0].maxBitrate = 8e6; p.degradationPreference = 'maintain-resolution'; s.setParameters(p).catch(() => {}); } }), 1500);
+  }
+}
+const sharp = { sdpTransform: sdp => { // H.264 first: laptops have a chip for it, so sending your picture costs almost nothing. And start sharp instead of warming up.
+  const chip = [...sdp.matchAll(/a=rtpmap:(\d+) H264\/90000/g)].map(m => m[1]).filter(n => new RegExp(`a=fmtp:${n} .*packetization-mode=1`).test(sdp));
+  return sdp.replace(/(m=video \d+ \S+) (.*)/, (_, head, list) => `${head} ${[...chip, ...list.split(' ').filter(n => !chip.includes(n))].join(' ')}`).replace(/a=fmtp:(\d+) (.*packetization-mode=1.*)/g, '$&;x-google-start-bitrate=4000;x-google-max-bitrate=8000').replace(/a=rtpmap:(\d+) VP8\/90000\r\n/g, '$&a=fmtp:$1 x-google-start-bitrate=3000;x-google-max-bitrate=6000\r\n');
+} };
+const outgoing = () => { const track = new MediaStreamTrackGenerator({ kind: 'video' }); side.out = track.writable.getWriter(); return new MediaStream([track, ...me.getAudioTracks()]); };
+async function invite() {
+  await begin(1, true);
+  const code = newCode(), peer = await online('come-over-' + code), web = location.protocol.startsWith('http');
+  say(web ? `<p>Send your friend this link:</p><p class="code">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code:</p><p class="code">${code}</p>`);
+  peer.on('connection', d => meet(d)); peer.on('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+}
+async function join(code) {
+  code = code.trim().toLowerCase().replace(/^(.{4})-?/, '$1-'); await begin(-1, true);
+  const peer = await online(), to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp));
+}
+
+const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.' })[e.type || e.name] || 'It could not start: ' + e.message;
+const press = (id, f) => { $(id).onclick = () => { const t = $('tall'); if (!t.value) { t.focus(); t.setCustomValidity('Pick your height first. It sets your real size.'); t.reportValidity(); return; } f().catch(e => say(`<p>${why(e)}</p>`)); }; };
+if (!window.__test) {
+  let last; try { last = localStorage.tall; } catch {}
+  $('tall').innerHTML = '<option value="">Pick one</option>' + Array.from({ length: 31 }, (_, i) => { const n = 50 + i, m = (n * .0254).toFixed(3); return `<option value="${m}"${m === (+last || 0).toFixed(3) ? ' selected' : ''}>${n / 12 | 0}′${n % 12}″ (${round(n * 2.54)} cm)</option>`; }).join('');
+  $('tall').onchange = () => $('tall').setCustomValidity('');
+  press('invite', invite); press('solo', () => begin(0, false));
+  press('join', async () => {
+    $('ways').innerHTML = '<input id="code" aria-label="Code from your friend" placeholder="abcd-2345" autocomplete="off" spellcheck="false"><button id="in">Come in</button>'; $('code').focus();
+    press('in', async () => { const c = $('code'); if (CODED.test(c.value.trim())) return join(c.value); c.setCustomValidity('A code looks like abcd-2345.'); c.reportValidity(); });
+    $('code').oninput = () => $('code').setCustomValidity(''); $('code').onkeydown = e => { if (e.key === 'Enter') $('in').click(); };
+  });
+  const code = location.hash.slice(1); if (CODED.test(code)) { $('ways').innerHTML = '<button id="in">Come in</button>'; press('in', () => join(code)); }
+  addEventListener('keydown', e => {
+    if (!side || e.metaKey || e.ctrlKey || e.target.matches?.('input, select')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'p') shot = performance.now();
+    if (k === 'r' && stage === 'together') go('ready');
+    if (k === 'h') { side.edge = (side.edge + 1) % EDGES.length; side.fresh = true; edgeShown = performance.now(); }
+    if (k === 'f') speeds = !speeds;
+    if (k === ' ' && (stage === 'empty' || stage === 'back')) { e.preventDefault(); go(side.place ? 'call' : 'ready'); }
+  });
+}
+window.comeOver = { Side, Tape, Body, LOOKS, get side() { return side; }, get stage() { return stage; } };
+</script>
+</body>
+</html>

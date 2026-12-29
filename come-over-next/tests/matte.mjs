@@ -1,0 +1,1 @@
+import { drive } from './drive.mjs'; await drive({ page: '/blank', limit: 100000, run: async p => { const r = await p.eval(`import('/matte.js').then(m => m.test())`); console.log('name\tedge error\toverlap %\tspill k px\tholes k px\n' + r.rows.join('\n')); console.log(r.ms); } }); process.exit(0);
