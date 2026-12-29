@@ -2,7 +2,7 @@
 import { drive } from './drive.mjs';
 const job = async () => {
   const src = `onmessage = async ({ data: { model, chip, pics, n, read } }) => { try {
-    const { FilesetResolver, PoseLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs'), files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm');
+    const { FilesetResolver, PoseLandmarker } = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/vision_bundle.mjs'), files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm');
     const small = new OffscreenCanvas(640, 360).getContext('2d', { willReadFrequently: read }), fine = new OffscreenCanvas(320, 180).getContext('2d', { willReadFrequently: true }); small.fillRect(0, 0, 640, 360);
     const p = await PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: model, delegate: chip }, runningMode: 'VIDEO', numPoses: 1, outputSegmentationMasks: true });
     const ms = [], a = [], b = [], c = []; let t = 1;

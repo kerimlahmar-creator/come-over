@@ -1,7 +1,7 @@
 // ---------- the page ----------
 const $ = id => document.getElementById(id), panel = $('panel'), say = html => { panel.innerHTML = html; panel.hidden = !html; }, write = (id, s) => { if ($(id).textContent !== s) $(id).textContent = s; }, hint = s => write('hint', s);
 const LETTERS = 'abcdefghjkmnpqrstuvwxyz23456789', newCode = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b, i) => (i === 4 ? '-' : '') + LETTERS[b % 31]).join(''), CODED = /^[a-z0-9]{4}-?[a-z0-9]{4}$/i;
-let side, me, stage = '', since = 0, shot = 0, edgeShown = -1e9, speeds = false, dim = 0;
+let side, me, peer, stage = '', since = 0, shot = 0, edgeShown = -1e9, speeds = false, dim = 0;
 const go = s => { stage = s; since = performance.now(); side.clear ||= s !== 'empty'; }; // clear: nobody stands in the way, so the room can be measured
 const bell = (() => { // the sound of someone arriving, made here so nothing has to load
   const rate = 22050, n = round(rate * 1.4), d = new DataView(new ArrayBuffer(44 + n * 2)), put = (at, s) => [...s].forEach((c, i) => d.setUint8(at + i, c.charCodeAt(0)));
@@ -74,9 +74,11 @@ async function replay() { // then let that recording step out of you, over and o
   await tape.done(); tape.play(performance.now() + 150); side.friend = tape; side.show = 0; chime(); go('together');
 }
 
-async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.now?.note.on || say(`<p>${why(e)}</p>`)); return p; } // once you are connected, the meeting server no longer matters
+// PeerJS lets the two browsers find each other through its own server, 0.peerjs.com. The server here only tells a browser its own address. PeerJS would add two relay servers, but its makers switched those off in December 2023, and the start page promises that a call goes straight from one browser to the other.
+const ROUTE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id, { config: ROUTE }); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.met || say(`<p>${why(e)}</p>`)); peer = p; } // once you are connected, the meeting server no longer matters
 function meet(data, call) { // measurements travel on one line, picture and voice on the other
-  const friend = side.friend ||= new Line(), gone = () => { if (side.friend !== friend || friend.over) return; friend.over = true; hint('They left.'); go('over'); };
+  const friend = side.friend ||= new Line(), gone = () => { if (side.friend !== friend || friend.over) return; friend.over = true; if (!friend.met) return say(`<p>${BLOCKED}</p>`); hint('They left.'); go('over'); };
   if (data) {
     data.on('open', () => { side.sendNote = n => data.open && data.send(n); });
     data.on('data', n => { if (n?.cam && n.feet && n.light && n.points) friend.hear(n); });
@@ -85,6 +87,7 @@ function meet(data, call) { // measurements travel on one line, picture and voic
   if (call) {
     call.on('stream', s => { const [track] = s.getVideoTracks(); if (!track || friend.voice) return; friend.watch(track); const v = friend.voice = new Audio(); v.srcObject = new MediaStream(s.getAudioTracks()); v.play().catch(() => {}); say(''); chime(); if (stage === 'call') go('call'); });
     call.on('close', gone);
+    const line = call.peerConnection; line.addEventListener('connectionstatechange', () => { if (line.connectionState === 'connected') friend.met = true; if (line.connectionState === 'failed') gone(); }); // PeerJS waits for iceConnectionState to say so, and in Chrome that one never does
     setTimeout(() => call.peerConnection?.getSenders().filter(s => s.track?.kind === 'video').forEach(s => { const p = s.getParameters(); if (p.encodings?.[0]) { p.encodings[0].maxBitrate = 8e6; p.degradationPreference = 'maintain-resolution'; s.setParameters(p).catch(() => {}); } }), 1500);
   }
 }
@@ -95,16 +98,20 @@ const sharp = { sdpTransform: sdp => { // H.264 first: laptops have a chip for i
 const outgoing = () => { const track = new MediaStreamTrackGenerator({ kind: 'video' }); side.out = track.writable.getWriter(); return new MediaStream([track, ...me.getAudioTracks()]); };
 async function invite() {
   await begin(1, true);
-  const code = newCode(), peer = await online('come-over-' + code), web = location.protocol.startsWith('http');
-  say(web ? `<p>Send your friend this link:</p><p class="code">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code:</p><p class="code">${code}</p>`);
-  peer.on('connection', d => meet(d)); peer.on('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+  const code = newCode(), web = location.protocol.startsWith('http'); await online('come-over-' + code);
+  say(web ? `<p>Send your friend this link. It works once.</p><p class="code link">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code. It works once.</p><p class="code">${code}</p>`);
+  // One friend per link. A second visitor would see and hear you without showing up in your room, so only the first one is answered, and the link stops working once they are here.
+  peer.once('connection', d => meet(d)); peer.once('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+  const door = setInterval(() => { if (side.friend?.now) { clearInterval(door); peer.disconnect(); } }, 500);
 }
 async function join(code) {
   code = code.trim().toLowerCase().replace(/^(.{4})-?/, '$1-'); await begin(-1, true);
-  const peer = await online(), to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp));
+  await online(); const to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp));
 }
 
-const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.' })[e.type || e.name] || 'It could not start: ' + e.message;
+const NOBODY = 'The server that connects you two doesn’t answer. Check your internet, or try again later.';
+const BLOCKED = 'The call can’t connect. Your network or your friend’s blocks it. Try another network, then start again with a new link.';
+const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.', 'server-error': NOBODY, 'socket-error': NOBODY })[e.type || e.name] || 'It could not start: ' + e.message;
 const press = (id, f) => { $(id).onclick = () => { const t = $('tall'); if (!t.value) { t.focus(); t.setCustomValidity('Pick your height first. It sets your real size.'); t.reportValidity(); return; } f().catch(e => say(`<p>${why(e)}</p>`)); }; };
 if (!window.__test) {
   let last; try { last = localStorage.tall; } catch {}
@@ -117,6 +124,7 @@ if (!window.__test) {
     $('code').oninput = () => $('code').setCustomValidity(''); $('code').onkeydown = e => { if (e.key === 'Enter') $('in').click(); };
   });
   const code = location.hash.slice(1); if (CODED.test(code)) { $('ways').innerHTML = '<button id="in">Come in</button>'; press('in', () => join(code)); }
+  addEventListener('pagehide', () => peer?.destroy()); // closing the tab says goodbye
   addEventListener('keydown', e => {
     if (!side || e.metaKey || e.ctrlKey || e.target.matches?.('input, select')) return;
     const k = e.key.toLowerCase();

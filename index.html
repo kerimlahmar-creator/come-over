@@ -7,17 +7,18 @@
 <style>
   html, body { margin: 0; height: 100%; background: #14130f; color: #f6f3ea; font: 500 18px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; overflow: hidden }
   canvas { position: fixed; inset: 0; margin: auto; width: 100vw; height: 100vh; object-fit: contain }
-  #panel { position: fixed; left: 6vw; bottom: 8vh; max-width: 33em }
+  #panel { position: fixed; left: 6vw; right: 6vw; bottom: 0; box-sizing: border-box; max-width: calc(33em + 32px); max-height: 100%; margin: 0 -16px; padding: 4vh 16px 8vh; overflow-y: auto; background: #14130f } /* the background keeps it readable once your room is behind it, and it scrolls when the window is too small */
   #panel h1 { font-size: clamp(44px, 7vw, 96px); line-height: 1; letter-spacing: -.035em; margin: 0 0 .3em; font-weight: 700 }
   #panel p { margin: 0 0 1.1em; color: #d8d3c5 }
   #panel .small { font-size: 14px; color: #a8a294 }
   #panel .code { font: 700 clamp(34px, 5vw, 60px)/1.1 ui-monospace, Menlo, monospace; color: #f6f3ea; user-select: all; overflow-wrap: anywhere }
+  #panel .link { font-size: 22px; line-height: 1.3 }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 0 0 1.1em }
   button, select, input { font: inherit; font-weight: 700; padding: .7em 1.2em; border: 0; border-radius: 0; background: #f6f3ea; color: #14130f }
   button { cursor: pointer } button.plain, select, input { background: #37342b; color: #f6f3ea } input { width: 9em; font-family: ui-monospace, Menlo, monospace }
   :focus-visible { outline: 3px solid #ffb84d; outline-offset: 3px }
   #hint { position: fixed; left: 4vw; right: 4vw; top: 5vh; text-align: center; font-size: clamp(24px, 6.4vw, 104px); line-height: 1.05; font-weight: 700; letter-spacing: -.02em; text-shadow: 0 2px 24px rgba(0,0,0,.75); pointer-events: none }
-  #note { position: fixed; left: 0; right: 0; bottom: 3vh; text-align: center; font-weight: 700; text-shadow: 0 1px 10px rgba(0,0,0,.9); pointer-events: none }
+  #note { position: fixed; left: 0; right: 0; bottom: 3vh; text-align: center; font-weight: 700; text-shadow: 0 1px 10px rgba(0,0,0,.9); pointer-events: none; z-index: 1 }
 </style>
 </head>
 <body>
@@ -26,10 +27,11 @@
 <div id="note"></div>
 <div id="panel">
   <h1>Come over.</h1>
-  <p>A friend far away walks into your room. They are their real size, they stand on your floor, and you can walk around each other. You each need a laptop, some space and a light on.</p>
+  <p>A friend far away walks into your room. They are their real size, they stand on your floor, and you can walk around each other. You each need a laptop with Chrome, some space and a light on.</p>
   <div class="row"><label for="tall">Your height</label><select id="tall"></select></div>
   <div class="row" id="ways"><button id="invite">Invite a friend</button><button id="join" class="plain">I have a code</button><button id="solo" class="plain">Try it alone</button></div>
-  <p class="small">Your friend sees only you, not your room. The call is encrypted and never recorded.</p>
+  <p class="small">Your friend sees you, not your room. Bits of it can still show right next to you. The picture and sound of a call go straight from your browser to theirs, encrypted. The page records neither, but each of you can take a photo with P. If your network or theirs blocks the straight way, the call can’t connect.</p>
+  <p class="small">The server that connects you two is 0.peerjs.com. It never gets picture or sound.</p>
 </div>
 <script type="module">
 // Each side is one ordinary webcam. The page learns your empty room, cuts you out of every picture, works out where you stand in metres, and stands your friend on your floor.
@@ -123,7 +125,7 @@ class Trail { // the tracker's last two answers, a and then b. Together they tel
 
 // ---------- helpers with their own threads, so the picture never waits for them ----------
 const thread = job => new Worker(URL.createObjectURL(new Blob([`(${job})()`], { type: 'text/javascript' })));
-const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task', LIGHTER = MODEL.replaceAll('_full', '_lite');
+const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task', LIGHTER = MODEL.replaceAll('_full', '_lite');
 function watcher() { // finds the person in a picture: 33 points on the body and a rough outline
   const CELLS = 576; // the room is also watched as 32 x 18 cells, to know its light, which parts have been seen empty, and whether the laptop was moved
   let make, tracker, small, tiny, light, n = 0, seen = new Uint8Array(CELLS), room = new Float32Array(CELLS * 3), before = null, still = 0;
@@ -752,7 +754,7 @@ class Line { // your friend's pictures and measurements arrive separately; the n
 // ---------- the page ----------
 const $ = id => document.getElementById(id), panel = $('panel'), say = html => { panel.innerHTML = html; panel.hidden = !html; }, write = (id, s) => { if ($(id).textContent !== s) $(id).textContent = s; }, hint = s => write('hint', s);
 const LETTERS = 'abcdefghjkmnpqrstuvwxyz23456789', newCode = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b, i) => (i === 4 ? '-' : '') + LETTERS[b % 31]).join(''), CODED = /^[a-z0-9]{4}-?[a-z0-9]{4}$/i;
-let side, me, stage = '', since = 0, shot = 0, edgeShown = -1e9, speeds = false, dim = 0;
+let side, me, peer, stage = '', since = 0, shot = 0, edgeShown = -1e9, speeds = false, dim = 0;
 const go = s => { stage = s; since = performance.now(); side.clear ||= s !== 'empty'; }; // clear: nobody stands in the way, so the room can be measured
 const bell = (() => { // the sound of someone arriving, made here so nothing has to load
   const rate = 22050, n = round(rate * 1.4), d = new DataView(new ArrayBuffer(44 + n * 2)), put = (at, s) => [...s].forEach((c, i) => d.setUint8(at + i, c.charCodeAt(0)));
@@ -825,9 +827,11 @@ async function replay() { // then let that recording step out of you, over and o
   await tape.done(); tape.play(performance.now() + 150); side.friend = tape; side.show = 0; chime(); go('together');
 }
 
-async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.now?.note.on || say(`<p>${why(e)}</p>`)); return p; } // once you are connected, the meeting server no longer matters
+// PeerJS lets the two browsers find each other through its own server, 0.peerjs.com. The server here only tells a browser its own address. PeerJS would add two relay servers, but its makers switched those off in December 2023, and the start page promises that a call goes straight from one browser to the other.
+const ROUTE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+async function online(id) { const { Peer } = await import('https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm'), p = new Peer(id, { config: ROUTE }); await new Promise((ok, no) => { p.once('open', ok); p.once('error', no); }); p.on('error', e => side.friend?.met || say(`<p>${why(e)}</p>`)); peer = p; } // once you are connected, the meeting server no longer matters
 function meet(data, call) { // measurements travel on one line, picture and voice on the other
-  const friend = side.friend ||= new Line(), gone = () => { if (side.friend !== friend || friend.over) return; friend.over = true; hint('They left.'); go('over'); };
+  const friend = side.friend ||= new Line(), gone = () => { if (side.friend !== friend || friend.over) return; friend.over = true; if (!friend.met) return say(`<p>${BLOCKED}</p>`); hint('They left.'); go('over'); };
   if (data) {
     data.on('open', () => { side.sendNote = n => data.open && data.send(n); });
     data.on('data', n => { if (n?.cam && n.feet && n.light && n.points) friend.hear(n); });
@@ -836,6 +840,7 @@ function meet(data, call) { // measurements travel on one line, picture and voic
   if (call) {
     call.on('stream', s => { const [track] = s.getVideoTracks(); if (!track || friend.voice) return; friend.watch(track); const v = friend.voice = new Audio(); v.srcObject = new MediaStream(s.getAudioTracks()); v.play().catch(() => {}); say(''); chime(); if (stage === 'call') go('call'); });
     call.on('close', gone);
+    const line = call.peerConnection; line.addEventListener('connectionstatechange', () => { if (line.connectionState === 'connected') friend.met = true; if (line.connectionState === 'failed') gone(); }); // PeerJS waits for iceConnectionState to say so, and in Chrome that one never does
     setTimeout(() => call.peerConnection?.getSenders().filter(s => s.track?.kind === 'video').forEach(s => { const p = s.getParameters(); if (p.encodings?.[0]) { p.encodings[0].maxBitrate = 8e6; p.degradationPreference = 'maintain-resolution'; s.setParameters(p).catch(() => {}); } }), 1500);
   }
 }
@@ -846,16 +851,20 @@ const sharp = { sdpTransform: sdp => { // H.264 first: laptops have a chip for i
 const outgoing = () => { const track = new MediaStreamTrackGenerator({ kind: 'video' }); side.out = track.writable.getWriter(); return new MediaStream([track, ...me.getAudioTracks()]); };
 async function invite() {
   await begin(1, true);
-  const code = newCode(), peer = await online('come-over-' + code), web = location.protocol.startsWith('http');
-  say(web ? `<p>Send your friend this link:</p><p class="code">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code:</p><p class="code">${code}</p>`);
-  peer.on('connection', d => meet(d)); peer.on('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+  const code = newCode(), web = location.protocol.startsWith('http'); await online('come-over-' + code);
+  say(web ? `<p>Send your friend this link. It works once.</p><p class="code link">${location.href.split('#')[0]}#${code}</p>` : `<p>Ask your friend to open this same page and type in this code. It works once.</p><p class="code">${code}</p>`);
+  // One friend per link. A second visitor would see and hear you without showing up in your room, so only the first one is answered, and the link stops working once they are here.
+  peer.once('connection', d => meet(d)); peer.once('call', c => { c.answer(outgoing(), sharp); meet(null, c); });
+  const door = setInterval(() => { if (side.friend?.now) { clearInterval(door); peer.disconnect(); } }, 500);
 }
 async function join(code) {
   code = code.trim().toLowerCase().replace(/^(.{4})-?/, '$1-'); await begin(-1, true);
-  const peer = await online(), to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp));
+  await online(); const to = 'come-over-' + code; meet(peer.connect(to, { serialization: 'json' }), peer.call(to, outgoing(), sharp));
 }
 
-const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.' })[e.type || e.name] || 'It could not start: ' + e.message;
+const NOBODY = 'The server that connects you two doesn’t answer. Check your internet, or try again later.';
+const BLOCKED = 'The call can’t connect. Your network or your friend’s blocks it. Try another network, then start again with a new link.';
+const why = e => ({ NotAllowedError: 'The camera is blocked. Allow it in the address bar, then reload the page.', NotFoundError: 'No camera found on this computer.', 'peer-unavailable': 'Nobody is waiting with that code. Check it, then reload the page.', network: 'The line dropped. Check your internet, then reload the page.', 'server-error': NOBODY, 'socket-error': NOBODY })[e.type || e.name] || 'It could not start: ' + e.message;
 const press = (id, f) => { $(id).onclick = () => { const t = $('tall'); if (!t.value) { t.focus(); t.setCustomValidity('Pick your height first. It sets your real size.'); t.reportValidity(); return; } f().catch(e => say(`<p>${why(e)}</p>`)); }; };
 if (!window.__test) {
   let last; try { last = localStorage.tall; } catch {}
@@ -868,6 +877,7 @@ if (!window.__test) {
     $('code').oninput = () => $('code').setCustomValidity(''); $('code').onkeydown = e => { if (e.key === 'Enter') $('in').click(); };
   });
   const code = location.hash.slice(1); if (CODED.test(code)) { $('ways').innerHTML = '<button id="in">Come in</button>'; press('in', () => join(code)); }
+  addEventListener('pagehide', () => peer?.destroy()); // closing the tab says goodbye
   addEventListener('keydown', e => {
     if (!side || e.metaKey || e.ctrlKey || e.target.matches?.('input, select')) return;
     const k = e.key.toLowerCase();

@@ -1,6 +1,6 @@
 // ---------- helpers with their own threads, so the picture never waits for them ----------
 const thread = job => new Worker(URL.createObjectURL(new Blob([`(${job})()`], { type: 'text/javascript' })));
-const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task', LIGHTER = MODEL.replaceAll('_full', '_lite');
+const TOOLS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35', MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task', LIGHTER = MODEL.replaceAll('_full', '_lite');
 function watcher() { // finds the person in a picture: 33 points on the body and a rough outline
   const CELLS = 576; // the room is also watched as 32 x 18 cells, to know its light, which parts have been seen empty, and whether the laptop was moved
   let make, tracker, small, tiny, light, n = 0, seen = new Uint8Array(CELLS), room = new Float32Array(CELLS * 3), before = null, still = 0;
